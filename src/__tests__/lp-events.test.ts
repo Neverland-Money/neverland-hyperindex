@@ -774,7 +774,7 @@ function seedTask5CanonicalV2Fixture(
 }
 
 function seedLeaderboardConfig(
-  TestHelpers: TestHelpersApi,
+  _TestHelpers: TestHelpersApi,
   mockDb: ReturnType<TestHelpersApi['MockDb']['createMockDb']>
 ) {
   return mockDb.entities.LeaderboardConfig.set({

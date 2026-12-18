@@ -17,9 +17,10 @@
 // Routing note: v2 binds the handler explicitly per `processEvent` call
 // (`mockEventRegisters.set(event, register)`), never by `srcAddress`. Synthetic
 // addresses therefore reach their handlers without any wildcard shim.
-/* eslint-disable @typescript-eslint/no-explicit-any */
+// biome-ignore-all lint/suspicious/noExplicitAny: This adapter loads generated test bindings dynamically.
 import fs from 'node:fs';
 import path from 'node:path';
+import type { AToken_Burn_event } from '../../generated';
 
 // Operator-only backfill gate (ENVIO_LEADERBOARD_LIVE_EPOCH) must be OFF during
 // tests so a populated .env can never gate mid-epoch keeper settlements. The
@@ -79,6 +80,30 @@ export const TestHelpers: any = loadNativeTestHelpers();
 // MockDb is structurally a proxy with `.entities.<Entity>.{get,set,getAll}` and
 // is threaded immutably through processEvent.
 export type MockDb = any;
+
+// A cash withdrawal emits the token debit first, then Pool.Withdraw in the same transaction.
+export async function processCashWithdrawal(
+  mockDb: MockDb,
+  burn: AToken_Burn_event,
+  pool: string,
+  reserve: string,
+  amount = burn.params.value + burn.params.balanceIncrease
+): Promise<MockDb> {
+  const debited = await TestHelpers.AToken.Burn.processEvent({ event: burn, mockDb });
+  const event = TestHelpers.Pool.Withdraw.createMockEvent({
+    reserve,
+    user: burn.params.from,
+    to: burn.params.target,
+    amount,
+    mockEventData: {
+      srcAddress: pool,
+      block: burn.block,
+      transaction: burn.transaction,
+      logIndex: burn.logIndex + 1,
+    },
+  });
+  return TestHelpers.Pool.Withdraw.processEvent({ event, mockDb: debited });
+}
 
 function loadContractStartBlocks(): Map<string, number> {
   const starts = new Map<string, number>();

@@ -55,26 +55,33 @@ no cheap way to do. Low value unless block ranges become load-bearing.
 
 ---
 
-## 3. Treasury mints drop the interest on the treasury's own position
+## 3. Treasury withdrawals drove lending balances negative (reindex pending)
 
-**Severity:** low. **Status:** open.
-**Where:** `src/handlers/tokenization.ts:112` and the treasury branch below it.
+The 2026-12-16 report on `82f6f2d` traced six negative treasury positions to
+`AToken.Mint`. The handler skipped the entire fee credit while withdrawals debited
+the treasury in full. An existing position, such as an OTC return, could go negative.
 
-`userBalanceChange = event.params.value - event.params.balanceIncrease`, and
-`totalATokenSupply` moves by that figure. For ordinary users the excluded
-`balanceIncrease` is recovered later from the index-based balance recomputation
-on their `UserReserve`. The treasury branch writes no `UserReserve`, so nothing
-recovers it there.
+`src/handlers/tokenization.ts` now credits the principal (`value - balanceIncrease`)
+and applies the event index to the resulting scaled balance. That includes interest
+on the old position once. The existing per-aToken treasury and Pool caller checks
+still distinguish fee mints from ordinary deposits. Reserve-wide interest accounting
+is unchanged. `Pool.ReserveDataUpdated` calculates growth on `totalATokenSupply`.
 
-So when `mintToTreasury` fires while the treasury _also_ holds a real aToken
-position — which happens, since OTC returns are supplied `onBehalfOf` the
-treasury — the interest accrued on that position is dropped from
-`totalATokenSupply` and is never credited anywhere.
+The Tide 11 snapshot replaces the old Tide 8 lending checkpoints with balances
+and open debt counts from a corrected replay. The [next blue/green reindex](DEPLOYMENT.md#treasury-balances)
+restores those rows directly and preserves the settled scores.
 
-Impact is bounded by interest on the treasury's own balance between two treasury
-mints, and it under-reports rather than inflates. Fixing it means tracking the
-treasury's position properly rather than skipping user accounting for it, which
-reopens the question of whether the treasury should appear as a supplier at all.
+Lending core 1.1.0 reports differences between balances rounded at the event
+index. Rounding each difference independently can leave a closed reserve counted
+as open. The indexer now reconstructs each new balance before dividing by the
+index. It rounds the division up for aTokens and down for debt. The change
+applies from block 85,339,000 on Pendle AUSD and 85,624,557 on the main market.
+Earlier token events keep half-up rounding. Burns stop at zero.
+
+An aToken transfer already reports exact shares. Each holder's new current
+balance, history and scoring checkpoint now use the resulting share count.
+Gateway withdrawals use the owner's transfer to determine the debit because
+the subsequent burn reflects the gateway's balance.
 
 ---
 

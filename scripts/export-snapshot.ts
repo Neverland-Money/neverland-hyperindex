@@ -19,8 +19,10 @@
  * `COPY ... FORMAT csv`, and `numeric` columns are written as QUOTED strings. A bare JSON
  * number loses its low digits above 2^53 the moment anything calls JSON.parse.
  *
- *   pnpm run export:snapshot -- --boundary-block 99809559
- *   pnpm run export:snapshot -- --boundary-block 99809559 --docker neverland-postgres
+ *   pnpm run export:snapshot -- --boundary-block 125039690 --docker neverland-postgres
+ *
+ * If a lending change would rescore settled Tides, pass the old scoring replay in --docker
+ * and the corrected replay in --lending-docker. Both must stop at the same handoff block.
  */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -58,7 +60,7 @@ export const SNAPSHOT_TABLES = [
   'PriceOracleAsset',
 ] as const;
 
-export type ColumnType = 'bigint' | 'int' | 'float' | 'text' | 'bool' | 'textArray';
+export type ColumnType = 'bigint' | 'int' | 'float' | 'text' | 'bool' | 'textArray' | 'bigintArray';
 
 export interface Column {
   readonly name: string;
@@ -73,6 +75,7 @@ export interface Column {
  */
 export function classify(dataType: string, elementType: string | null): ColumnType {
   if (dataType === 'ARRAY') {
+    if (elementType === 'numeric') return 'bigintArray';
     if (elementType && elementType !== 'text') {
       throw new Error(`unsupported array element type: ${elementType}`);
     }
@@ -133,6 +136,7 @@ export function encodeCell(value: string | null, type: ColumnType): string {
       return value;
     case 'bool':
       return value === 't' || value === 'true' ? 'true' : 'false';
+    case 'bigintArray':
     case 'textArray':
       return JSON.stringify(parsePgArray(value));
     default:
@@ -154,7 +158,8 @@ export function encodeSnapshot(
   tables: Readonly<Record<string, TableDump>>,
   boundaryBlock: number,
   lastTide: number,
-  exportedAt: string
+  exportedAt: string,
+  separateLendingReplay = false
 ): string {
   const parts: string[] = [];
   parts.push('{');
@@ -163,7 +168,10 @@ export function encodeSnapshot(
   // end-of-Tide-N snapshot can never be stamped after a different tide has been removed or added.
   parts.push(`  "lastTide": ${lastTide},`);
   parts.push(`  "exportedAt": ${JSON.stringify(exportedAt)},`);
-  parts.push('  "source": "full resync with PREFILL_HISTORIC_EPOCHS=false, stopped at end_block",');
+  const source = separateLendingReplay
+    ? 'Full scoring and corrected lending replays with PREFILL_HISTORIC_EPOCHS=false at the same end_block'
+    : 'full resync with PREFILL_HISTORIC_EPOCHS=false, stopped at end_block';
+  parts.push(`  "source": ${JSON.stringify(source)},`);
   parts.push('  "tables": {');
   const names = Object.keys(tables);
   names.forEach((name, ti) => {
@@ -220,6 +228,125 @@ function describeTable(table: string, container?: string): Column[] {
   });
 }
 
+function readTable(table: string, container?: string): TableDump {
+  const columns = describeTable(table, container);
+  const csv = psql(buildSnapshotCopySql(table, columns), container);
+  const rows = parseCsv(csv).map(cells =>
+    columns.map((_, i) => {
+      const cell = cells[i];
+      return cell === undefined || cell === '\\N' ? null : cell;
+    })
+  );
+  return { columns, rows };
+}
+
+/**
+ * The new replay owns the positions and their checkpoints. Retain the old replay's points
+ * and links by primary key, even if a fee mint introduced a new position between two rows.
+ * A new position has no settled points. Never discard an existing scored position.
+ */
+export function keepSettledFields(
+  corrected: TableDump,
+  settled: TableDump,
+  fields: readonly string[],
+  empty: string | null,
+  closedPositions?: ReadonlySet<string>
+): TableDump {
+  const index = (dump: TableDump, field: string) => {
+    const i = dump.columns.findIndex(c => c.name === field);
+    if (i < 0) throw new Error(`missing snapshot column ${field}`);
+    return i;
+  };
+  const id = index(corrected, 'id');
+  const oldId = index(settled, 'id');
+  const mapping = fields.map(field => [index(corrected, field), index(settled, field)]);
+  const old = new Map(settled.rows.map(row => [row[oldId], row]));
+  const rows = corrected.rows.map(row => {
+    const previous = old.get(row[id]);
+    old.delete(row[id]);
+    const result = [...row];
+    for (const [to, from] of mapping) result[to] = previous ? previous[from] : empty;
+    return result;
+  });
+  for (const [key, row] of old) {
+    // Positions closed before scoring began can have a historic checkpoint only
+    // because of rounding dust. Keep its earned points and timestamps. Absence of
+    // a new checkpoint alone is insufficient evidence that a position closed.
+    if (closedPositions) {
+      if (!key || !closedPositions.has(key)) {
+        throw new Error(`corrected replay is missing a checkpoint for ${key}`);
+      }
+      const balances = ['lastDepositTokens', 'lastDepositUsd', 'lastBorrowTokens', 'lastBorrowUsd'];
+      rows.push(
+        corrected.columns.map(({ name }) => balances.includes(name) ? '0' : row[index(settled, name)])
+      );
+      continue;
+    }
+    if (mapping.some(([, from]) => row[from] !== empty)) {
+      throw new Error(`corrected replay is missing scored row ${key}`);
+    }
+  }
+  return { columns: corrected.columns, rows };
+}
+
+function checkBoundary(boundaryBlock: number, container?: string): number {
+  // `--boundary-block` is only a label written into the file; the DATA comes from whatever the
+  // database currently holds. Exporting from a database that has run past the boundary produces
+  // a file that CLAIMS to be a boundary image while carrying live-Tide rows -- the cumulative
+  // tables have no epoch column, so nothing downstream can detect it. Refuse outright unless the
+  // indexer stopped exactly where the caller says it did.
+  const [progress, endBlock] = psql(
+    `select "progressBlock", "endBlock" from "_meta" where "chainId" = 143`,
+    container
+  ).trim().split('|');
+  if (progress === '') {
+    throw new Error('cannot read _meta.progressBlock; is this an indexed database?');
+  }
+  if (Number(progress) !== boundaryBlock || Number(endBlock) !== boundaryBlock) {
+    throw new Error(
+      `database is at block ${progress} with end_block ${endBlock}, expected ${boundaryBlock}. ` +
+        'Sync with PREFILL_HISTORIC_EPOCHS=false and end_block set to the boundary, then export.'
+    );
+  }
+
+  // A scheduled future Tide is also inactive. Require a closed current Tide in the
+  // settlement gap so a running Tide can never be included in the cumulative state.
+  const lastTideRaw = psql(
+    `select e."epochNumber" from "LeaderboardState" s
+     join "LeaderboardEpoch" e on e."epochNumber" = s."currentEpochNumber"
+     where s.id = 'current' and not s."isActive" and not e."isActive"
+       and e."endTime" > 0 and e."endBlock" > 0`,
+    container
+  ).trim();
+  const lastTide = Number(lastTideRaw);
+  if (!Number.isInteger(lastTide) || lastTide < 1) {
+    throw new Error('the database must be in the settlement gap after a closed Tide');
+  }
+  return lastTide;
+}
+
+// Check the lending replay once at export. The loader can then restore each row without
+// querying the database for every user or trying to repair negative balances on the fly.
+function checkLendingState(container?: string): void {
+  const invalid = psql(
+    `with debts as (
+       select "user_id", count(*) as n from "UserReserve"
+       where "scaledDebt" > 0 group by "user_id"
+     )
+     select exists (
+       select 1 from "User" u full join debts d on u.id = d."user_id"
+       where u."borrowedReservesCount" is distinct from coalesce(d.n, 0)
+     ) or exists (
+       select 1 from "UserReservePoints"
+       where least("lastDepositTokens", "lastDepositUsd", "lastBorrowTokens", "lastBorrowUsd") < 0
+     )`,
+    container
+  ).trim();
+  if (invalid !== 'f') {
+    throw new Error('inconsistent open debt counts or negative lending checkpoints');
+  }
+}
+
 function main(): void {
   const argv = process.argv.slice(2);
   const at = (flag: string) => {
@@ -234,53 +361,51 @@ function main(): void {
   const dir = at('--out') ?? path.resolve(process.cwd(), 'data');
   const stamp = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
 
-  // `--boundary-block` is only a label written into the file; the DATA comes from whatever the
-  // database currently holds. Exporting from a database that has run past the boundary produces
-  // a file that CLAIMS to be a boundary image while carrying live-Tide rows -- the cumulative
-  // tables have no epoch column, so nothing downstream can detect it. Refuse outright unless the
-  // indexer stopped exactly where the caller says it did.
-  const progress = psql(
-    `select coalesce((select "progressBlock"::text from "_meta" limit 1), '')`,
-    container
-  ).trim();
-  if (progress === '') {
-    throw new Error('cannot read _meta.progressBlock; is this an indexed database?');
+  const lastTide = checkBoundary(boundaryBlock, container);
+  const lending = at('--lending-docker');
+  if (lending && checkBoundary(boundaryBlock, lending) !== lastTide) {
+    throw new Error('scoring and lending replays ended on different Tides');
   }
-  if (Number(progress) !== boundaryBlock) {
-    throw new Error(
-      `database is at block ${progress} but --boundary-block says ${boundaryBlock}. ` +
-        'Sync with PREFILL_HISTORIC_EPOCHS=false and end_block set to the boundary, then export.'
-    );
-  }
+  checkLendingState(lending ?? container);
 
   const tables: Record<string, TableDump> = {};
   for (const table of SNAPSHOT_TABLES) {
-    const columns = describeTable(table, container);
-    const csv = psql(buildSnapshotCopySql(table, columns), container);
-    const rows = parseCsv(csv).map(cells =>
-      columns.map((_, i) => {
-        const cell = cells[i];
-        return cell === undefined || cell === '\\N' ? null : cell;
-      })
-    );
-    tables[table] = { columns, rows };
-    console.log(`${table}: ${rows.length} rows, ${columns.length} columns`);
+    let dump: TableDump;
+    if (lending && table === 'User') {
+      dump = keepSettledFields(
+        readTable(table, lending),
+        readTable(table, container),
+        ['points_id'],
+        null
+      );
+    } else if (lending && table === 'UserReservePoints') {
+      const closed = psql(
+        `select "user_id" || ':' || "reserve_id" from "UserReserve"
+         where "scaledATokenBalance" = 0 and "currentATokenBalance" = 0
+           and "scaledDebt" = 0 and "currentDebt" = 0`,
+        lending
+      );
+      dump = keepSettledFields(
+        readTable(table, lending),
+        readTable(table, container),
+        ['depositPoints', 'borrowPoints', 'totalPoints'],
+        '0',
+        new Set(closed.trim().split('\n'))
+      );
+    } else {
+      // The oracle price integrals and the reserve lists go with the lending checkpoints.
+      const useLending = lending && (table === 'UserReserveList' || table === 'PriceOracleAsset');
+      dump = readTable(table, useLending ? lending : container);
+    }
+    tables[table] = dump;
+    console.log(`${table}: ${dump.rows.length} rows, ${dump.columns.length} columns`);
   }
 
   // Gzipped: these artifacts ship through git (the deploy bind-mounts the repo), history is
   // append-only, and a tide closes monthly. Raw that is ~1.4 GB/year of unreclaimable history;
   // compressed it is ~200 MB/year. prefill reads .gz in preference to the plain file.
   const file = path.join(dir, 'prefill-snapshot.json.gz');
-  // The image is an end-of-Tide-N state; record N so prefill can refuse a mismatched tide set.
-  const lastTideRaw = psql(
-    `select coalesce(max("epochNumber"), 0)::text from "LeaderboardEpoch" where not "isActive"`,
-    container
-  ).trim();
-  const lastTide = Number(lastTideRaw);
-  if (!Number.isInteger(lastTide) || lastTide < 1) {
-    throw new Error(`cannot determine the last settled tide (got "${lastTideRaw}")`);
-  }
-  const json = encodeSnapshot(tables, boundaryBlock, lastTide, stamp);
+  const json = encodeSnapshot(tables, boundaryBlock, lastTide, stamp, Boolean(lending));
   fs.writeFileSync(file, zlib.gzipSync(Buffer.from(json, 'utf8'), { level: 9 }));
   const bytes = fs.statSync(file).size;
   console.log(

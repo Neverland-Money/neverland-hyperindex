@@ -185,7 +185,7 @@ export function calculatePositionPoints(
  */
 export function calculateDepositPoints(
   scaledBalance: bigint,
-  currentIndex: bigint,
+  _currentIndex: bigint,
   lastIndex: bigint,
   priceUsdE8: bigint,
   decimals: number,
@@ -215,7 +215,7 @@ export function calculateDepositPoints(
  */
 export function calculateBorrowPoints(
   scaledDebt: bigint,
-  currentIndex: bigint,
+  _currentIndex: bigint,
   lastIndex: bigint,
   priceUsdE8: bigint,
   decimals: number,

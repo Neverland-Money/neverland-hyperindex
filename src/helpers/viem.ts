@@ -279,6 +279,6 @@ export async function readContract<T = unknown>(
     abi,
     functionName,
     args,
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    // biome-ignore lint/suspicious/noExplicitAny: The ABI and function name are selected at runtime.
   } as any)) as T;
 }

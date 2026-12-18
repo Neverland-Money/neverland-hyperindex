@@ -69,7 +69,7 @@ async function getOrInitDustLockToken(context: handlerContext, tokenId: string, 
   return token;
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
+// biome-ignore lint/suspicious/noExplicitAny: Admin events share transaction metadata across generated event types.
 function createAdminEventId(event: any): string {
   return `${event.transaction.hash}-${event.logIndex}`;
 }

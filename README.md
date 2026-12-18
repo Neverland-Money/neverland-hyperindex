@@ -98,11 +98,17 @@ Set `ENVIO_LEADERBOARD_LIVE_EPOCH` to the current live Tide for the same replay.
 
 ### Code Quality
 
-- `pnpm run format`: Format code with Prettier
-- `pnpm run format:check`: Check code formatting
-- `pnpm run lint`: Run ESLint checks
-- `pnpm run lint:fix`: Fix ESLint issues
-- `pnpm run type-check`: Perform TypeScript type checking
+Biome formats TypeScript under `src/`, ABI JSON, and root JSON and YAML files.
+It lints TypeScript across the repository, including `scripts/`. The configuration
+in `biome.json` excludes generated bindings, build output and lockfiles.
+
+| Command | Purpose |
+| --- | --- |
+| `pnpm run format` | Apply Biome formatting |
+| `pnpm run format:check` | Check formatting without writing files |
+| `pnpm run lint` | Check TypeScript with Biome |
+| `pnpm run lint:fix` | Apply safe Biome lint fixes |
+| `pnpm run type-check` | Regenerate Envio bindings and run the TypeScript compiler |
 
 ### Testing
 

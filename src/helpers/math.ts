@@ -26,6 +26,34 @@ export function rayDiv(a: bigint, b: bigint): bigint {
   return (a * RAY + halfB) / b;
 }
 
+type BalanceRounding = 'half-up' | 'floor' | 'ceil';
+
+export function tokenBalance(scaled: bigint, index: bigint, rounding: BalanceRounding): bigint {
+  if (rounding === 'half-up') return rayMul(scaled, index);
+  return (scaled * index + (rounding === 'ceil' ? RAY - 1n : 0n)) / RAY;
+}
+
+/**
+ * Legacy events report the action amount. In 1.1.0 the signed change is the
+ * difference of two rounded balances at the event index. Rebuild the whole
+ * post-event balance before converting back to shares. At index >= RAY,
+ * ceil inverts the aToken floor exactly and floor inverts the debt ceiling.
+ */
+export function applyTokenChange(
+  scaled: bigint,
+  change: bigint,
+  index: bigint,
+  rounding: BalanceRounding
+): bigint {
+  if (rounding === 'half-up') {
+    const next = scaled + (change < 0n ? -rayDiv(-change, index) : rayDiv(change, index));
+    return next > 0n ? next : 0n;
+  }
+  const balance = tokenBalance(scaled, index, rounding) + change;
+  if (balance <= 0n) return 0n;
+  return (balance * RAY + (rounding === 'floor' ? index - 1n : 0n)) / index;
+}
+
 export function rayToWad(a: bigint): bigint {
   const halfRatio = WAD_RAY_RATIO / 2n;
   return (a + halfRatio) / WAD_RAY_RATIO;

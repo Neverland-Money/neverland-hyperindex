@@ -1,0 +1,83 @@
+# yaml-language-server: $schema=https://docs.coderabbit.ai/schema/schema.v3.json
+version: 3
+inheritance: false
+language: en-US
+reviews:
+  behavior:
+    profile: chill
+    status:
+      progress_updates: true
+      fail_on_error: true
+    auto_approvals:
+      enabled: false
+      allow_author_approval: false
+      override_requested_reviewers_only: true
+    code_guidelines:
+      enabled: true
+      filePatterns:
+        - AGENTS.md
+        - CLAUDE.md
+        - files: ISSUES.md
+          applyTo: "src/handlers/**,src/helpers/**,src/__tests__/**,scripts/compare-leaderboard-parity.ts,scripts/export-*.ts"
+        - files: DEPLOYMENT.md
+          applyTo: >-
+            src/helpers/prefill.ts,src/handlers/shared.ts,src/handlers/leaderboard*.ts,
+            src/handlers/lp*.ts,src/helpers/points.ts,src/helpers/lpGrowthMath.ts,
+            src/helpers/constants.ts,scripts/export-*.ts,scripts/compare-leaderboard-parity.ts,
+            patches/**,docker-compose*.yml,*.sh,pnpm-workspace.yaml
+        - files: README.md
+          applyTo: "config.yaml,schema.graphql,package.json,.github/workflows/**,scripts/**"
+    merge_risk_instructions: >-
+      Explain whether a change would alter persisted balances, settled Tides or GraphQL
+      consumers. Identify any replay, snapshot or deployment steps needed for existing
+      databases and cite the affected path.
+  auto_review:
+    enabled: true
+    incremental_review: true
+    drafts: false
+    pause_after_reviewed_commits: 0
+  output:
+    review_details: true
+    review_info: true
+    summary:
+      placement: walkthrough
+    chat:
+      allow_non_org_members: false
+    metadata:
+      labels:
+        mode: apply
+        instructions:
+          - label: protocol
+            instructions: Lending pools, reserves, token balances, liquidations or protocol revenue.
+          - label: data
+            instructions: Entity keys, stored state, aggregates or history calculations.
+          - label: api
+            instructions: GraphQL schema or externally visible query contracts.
+          - label: sync
+            instructions: Event selection, contract discovery, preload, replay or chain synchronization.
+          - label: snapshot
+            instructions: Historical prefill, snapshot export, restoration or parity verification.
+          - label: tides
+            instructions: User points, epochs, leaderboard settlement or NFT multipliers.
+          - label: lp-points
+            instructions: Liquidity pool positions, points, cutovers or fee APR.
+          - label: dust
+            instructions: DUST, veDUST, voting escrow or reward distributions.
+          - label: infra
+            instructions: CI, development tooling, containers, deployment or operations.
+          - label: dependencies
+            instructions: Dependency versions, lockfiles, package patches or update automation.
+          - label: docs
+            instructions: Documentation, guides, runbooks or release notes.
+          - label: tests
+            instructions: Tests, fixtures, test helpers or coverage infrastructure.
+          - label: security
+            instructions: Changes to access controls, credential handling or trust boundaries.
+          - label: breaking-change
+            instructions: Existing consumers or operators must migrate to stay compatible.
+fun:
+  tone_instructions: >-
+    Write concise technical feedback in US English. Lead with the reachable case,
+    observed consequence and evidence. Accept documented exceptions. Skip praise and filler.
+  in_progress_fortune: false
+  art: false

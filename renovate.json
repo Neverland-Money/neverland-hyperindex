@@ -1,0 +1,11 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended"],
+  "timezone": "Etc/UTC",
+  "schedule": ["* * * * 0"],
+  "updateNotScheduled": false,
+  "lockFileMaintenance": {
+    "enabled": false,
+    "schedule": ["* * * * 0"]
+  }
+}

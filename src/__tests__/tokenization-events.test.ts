@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { TestHelpers } from './v3-test-helpers';
+import { processCashWithdrawal, TestHelpers } from './v3-test-helpers';
 
 import { createDefaultReserve } from '../helpers/entityHelpers';
 import { KNOWN_GATEWAYS, WMON_ADDRESS } from '../helpers/constants';
@@ -197,6 +197,7 @@ test('gateway withdrawals attribute redeem to actual user', async () => {
     user_id: ADDRESSES.fromUser,
     reserve_id: reserveId,
     scaledATokenBalance: 1000n * UNIT,
+    scaledTreasuryFees: 0n,
     currentATokenBalance: 1000n * UNIT,
     scaledDebt: 0n,
     currentDebt: 0n,
@@ -243,7 +244,7 @@ test('gateway withdrawals attribute redeem to actual user', async () => {
     index: RAY,
     ...burnMeta,
   });
-  mockDb = await TestHelpers.AToken.Burn.processEvent({ event: burn, mockDb });
+  mockDb = await processCashWithdrawal(mockDb, burn, ADDRESSES.pool, ADDRESSES.asset);
 
   const redeemId = `${txHash}:${burnLogIndex}:${userReserveId}`;
   const redeem = mockDb.entities.RedeemUnderlying.get(redeemId);
@@ -332,6 +333,7 @@ test('aToken burn updates balances and reserve totals', async () => {
     user_id: ADDRESSES.fromUser,
     reserve_id: reserveId,
     scaledATokenBalance: 1000n,
+    scaledTreasuryFees: 0n,
     currentATokenBalance: 1000n,
     scaledDebt: 0n,
     currentDebt: 0n,
@@ -492,6 +494,7 @@ test('aToken burn falls back to user reserve index when reserve missing', async 
     user_id: ADDRESSES.fromUser,
     reserve_id: reserveId,
     scaledATokenBalance: 100n,
+    scaledTreasuryFees: 0n,
     currentATokenBalance: 100n,
     scaledDebt: 0n,
     currentDebt: 0n,
@@ -509,7 +512,7 @@ test('aToken burn falls back to user reserve index when reserve missing', async 
     index: RAY,
     ...eventData(38, 2110, ADDRESSES.aToken),
   });
-  mockDb = await TestHelpers.AToken.Burn.processEvent({ event: burn, mockDb });
+  mockDb = await processCashWithdrawal(mockDb, burn, ADDRESSES.pool, ADDRESSES.asset);
 
   const updated = mockDb.entities.UserReserve.get(userReserveId);
   assert.equal(updated?.variableBorrowIndex, 777n);
@@ -573,6 +576,7 @@ test('aToken mint handles missing reserve and collateral updates', async () => {
     user_id: ADDRESSES.fromUser,
     reserve_id: reserveId,
     scaledATokenBalance: 0n,
+    scaledTreasuryFees: 0n,
     currentATokenBalance: 0n,
     scaledDebt: 0n,
     currentDebt: 0n,
@@ -774,6 +778,7 @@ test('balance transfers clamp collateral when reserve totals are too small', asy
     user_id: ADDRESSES.fromUser,
     reserve_id: reserveId,
     scaledATokenBalance: 100n,
+    scaledTreasuryFees: 0n,
     currentATokenBalance: 100n,
     scaledDebt: 0n,
     currentDebt: 0n,
@@ -788,6 +793,7 @@ test('balance transfers clamp collateral when reserve totals are too small', asy
     user_id: ADDRESSES.toUser,
     reserve_id: reserveId,
     scaledATokenBalance: 0n,
+    scaledTreasuryFees: 0n,
     currentATokenBalance: 0n,
     scaledDebt: 0n,
     currentDebt: 0n,
@@ -1329,6 +1335,7 @@ test('debt token burns fall back to the event index when the reserve row is miss
     user_id: ADDRESSES.fromUser,
     reserve_id: reserveId,
     scaledATokenBalance: 0n,
+    scaledTreasuryFees: 0n,
     currentATokenBalance: 0n,
     scaledDebt: 1000n,
     currentDebt: 1000n,
@@ -1391,6 +1398,7 @@ test('debt token burns fall back to the event index when the reserve index is ze
     user_id: ADDRESSES.fromUser,
     reserve_id: reserveId,
     scaledATokenBalance: 0n,
+    scaledTreasuryFees: 0n,
     currentATokenBalance: 0n,
     scaledDebt: 1000n,
     currentDebt: 1000n,

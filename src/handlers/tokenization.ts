@@ -4,7 +4,7 @@
  */
 
 import { AToken, VariableDebtToken } from '../../generated';
-import { rayDiv, rayMul, toDecimal } from '../helpers/math';
+import { applyTokenChange, tokenBalance, toDecimal } from '../helpers/math';
 import {
   isGatewayAddress,
   KNOWN_GATEWAYS,
@@ -12,6 +12,7 @@ import {
   getTokenMetadata,
   deriveReserveSymbolFromAToken,
   normalizeAddress,
+  usesDirectionalRounding,
 } from '../helpers/constants';
 import {
   recordProtocolTransaction,
@@ -24,13 +25,25 @@ import {
   updatePriceOracleIndex,
   awardDailySupplyPoints,
   awardDailyBorrowPoints,
-  awardDailyWithdrawPoints,
-  awardDailyRepayPoints,
+  pendingATokenDebitId,
 } from './shared';
 import { updateReserveUsdValues } from '../helpers/protocolAggregation';
 import { createDefaultReserve, getHistoryEntityId } from '../helpers/entityHelpers';
 
-import type { handlerContext } from '../../generated';
+import type {
+  AToken_Burn_event,
+  AToken_Mint_event,
+  UserReserve,
+  VariableDebtToken_Burn_event,
+  VariableDebtToken_Mint_event,
+  handlerContext,
+} from '../../generated';
+
+// Converting an event amount back to scaled units can round a closing
+// withdrawal or repayment above the remaining indexed balance.
+function subtractBalance(balance: bigint, amount: bigint): bigint {
+  return balance > amount ? balance - amount : 0n;
+}
 
 async function getOrCreateUserReserveForAllowance(
   context: handlerContext,
@@ -51,6 +64,7 @@ async function getOrCreateUserReserveForAllowance(
       user_id: normalizedUser,
       reserve_id: normalizedReserveId,
       scaledATokenBalance: 0n,
+      scaledTreasuryFees: 0n,
       currentATokenBalance: 0n,
       scaledDebt: 0n,
       currentDebt: 0n,
@@ -70,12 +84,15 @@ async function getOrCreateUserReserveForAllowance(
 // ============================================
 
 AToken.Mint.handler(async ({ event, context }) => {
-  await recordProtocolTransaction(
-    context,
-    event.transaction.hash,
-    Number(event.block.timestamp),
-    BigInt(event.block.number)
-  );
+  // A debit smaller than accrued interest emits Mint with a net increase.
+  const userBalanceChange = event.params.value - event.params.balanceIncrease;
+  if (userBalanceChange < 0n) {
+    return handleATokenDebit(context, event, -userBalanceChange);
+  }
+
+  const timestamp = Number(event.block.timestamp);
+  const blockNumber = BigInt(event.block.number);
+  await recordProtocolTransaction(context, event.transaction.hash, timestamp, blockNumber);
 
   const tokenAddress = normalizeAddress(event.srcAddress);
   const subToken = await context.SubToken.get(tokenAddress);
@@ -88,162 +105,132 @@ AToken.Mint.handler(async ({ event, context }) => {
   const userReserveId = `${userAddress}-${reserveId}`;
 
   // A treasury mint is Mint(caller = the Pool contract, onBehalfOf = treasury),
-  // emitted by AToken.mintToTreasury. An ordinary deposit - including one made
-  // BY the treasury address - carries the supplier as caller, and an aToken
-  // transfer is not a Mint at all, so neither is misread as revenue here.
+  // emitted by AToken.mintToTreasury. Ordinary deposits carry the supplier as
+  // caller. Interest-only Mint events on transfers have zero new principal.
   const aTokenTreasury = await context.ATokenTreasury.get(tokenAddress);
   const isTreasury =
     aTokenTreasury !== undefined &&
     normalizeAddress(event.params.caller) === aTokenTreasury.poolContract &&
     userAddress === aTokenTreasury.treasury;
-  if (!isTreasury) {
-    await getOrCreateUser(context, userAddress);
-  }
+  const isDeposit = !isTreasury && userBalanceChange > 0n;
 
   const reserve = await context.Reserve.get(reserveId);
-
-  // Subgraph logic: userBalanceChange = value - balanceIncrease (actual new deposit)
-  // Then scale down by index to get scaled balance
-  const userBalanceChange = event.params.value - event.params.balanceIncrease;
   let userReserve = await context.UserReserve.get(userReserveId);
-  if (!isTreasury) {
-    if (!userReserve) {
-      userReserve = {
-        id: userReserveId,
-        pool_id: poolId,
-        user_id: userAddress,
-        reserve_id: reserveId,
-        scaledATokenBalance: 0n,
-        currentATokenBalance: 0n,
-        scaledDebt: 0n,
-        currentDebt: 0n,
-        liquidityRate: 0n,
-        variableBorrowIndex: 0n,
-        usageAsCollateralEnabledOnUser: false,
-        lastUpdateTimestamp: Number(event.block.timestamp),
-      };
-      await addReserveToUserList(context, userAddress, reserveId, Number(event.block.timestamp));
-    }
+  // Neither fees nor interest-only mints enroll a position. A real transfer
+  // registers its participants when BalanceTransfer arrives.
+  if (isDeposit) {
+    await getOrCreateUser(context, userAddress);
+    await addReserveToUserList(context, userAddress, reserveId, timestamp);
+  }
 
-    await settlePointsForUser(
-      context,
-      userAddress,
-      reserveId,
-      Number(event.block.timestamp),
-      BigInt(event.block.number),
-      { ignoreCooldown: true }
-    );
-
-    const calculatedAmount = rayDiv(userBalanceChange, event.params.index);
-
-    const newScaledBalance = userReserve.scaledATokenBalance + calculatedAmount;
-    const newCurrentBalance = rayMul(newScaledBalance, event.params.index);
-
-    context.UserReserve.set({
-      ...userReserve,
-      scaledATokenBalance: newScaledBalance,
-      currentATokenBalance: newCurrentBalance,
-      liquidityRate: reserve?.liquidityRate || 0n,
-      variableBorrowIndex: reserve?.variableBorrowIndex || 0n,
-      lastUpdateTimestamp: Number(event.block.timestamp),
-    });
-
-    const historyId = `${userReserveId}:${event.transaction.hash}:${event.logIndex}`;
-    context.ATokenBalanceHistoryItem.set({
-      id: historyId,
-      userReserve_id: userReserveId,
-      timestamp: Number(event.block.timestamp),
-      scaledATokenBalance: newScaledBalance,
-      currentATokenBalance: newCurrentBalance,
-      index: event.params.index,
+  // Settle an existing scored position before advancing its checkpoint.
+  if (
+    isDeposit ||
+    (await context.UserReserveList.get(userAddress))?.reserveIds.includes(reserveId)
+  ) {
+    await settlePointsForUser(context, userAddress, reserveId, timestamp, blockNumber, {
+      ignoreCooldown: true,
     });
   }
+
+  if (!userReserve) {
+    userReserve = {
+      id: userReserveId,
+      pool_id: poolId,
+      user_id: userAddress,
+      reserve_id: reserveId,
+      scaledATokenBalance: 0n,
+      scaledTreasuryFees: 0n,
+      currentATokenBalance: 0n,
+      scaledDebt: 0n,
+      currentDebt: 0n,
+      liquidityRate: 0n,
+      variableBorrowIndex: 0n,
+      usageAsCollateralEnabledOnUser: false,
+      lastUpdateTimestamp: timestamp,
+    };
+  }
+
+  // Treasury aTokens can be withdrawn just like deposits. The index already
+  // accounts for interest on the old balance, so only scale the new principal.
+  const rounding = usesDirectionalRounding(poolId, event.block.number) ? 'floor' : 'half-up';
+  const newScaledBalance = applyTokenChange(
+    userReserve.scaledATokenBalance,
+    userBalanceChange,
+    event.params.index,
+    rounding
+  );
+  const scaledAmount = newScaledBalance - userReserve.scaledATokenBalance;
+  const newCurrentBalance = tokenBalance(newScaledBalance, event.params.index, rounding);
+
+  context.UserReserve.set({
+    ...userReserve,
+    scaledATokenBalance: newScaledBalance,
+    scaledTreasuryFees: isTreasury
+      ? userReserve.scaledTreasuryFees + scaledAmount
+      : userReserve.scaledTreasuryFees,
+    currentATokenBalance: newCurrentBalance,
+    liquidityRate: reserve?.liquidityRate || 0n,
+    variableBorrowIndex: reserve?.variableBorrowIndex || 0n,
+    lastUpdateTimestamp: timestamp,
+  });
+
+  context.ATokenBalanceHistoryItem.set({
+    id: `${userReserveId}:${event.transaction.hash}:${event.logIndex}`,
+    userReserve_id: userReserveId,
+    timestamp,
+    scaledATokenBalance: newScaledBalance,
+    currentATokenBalance: newCurrentBalance,
+    index: event.params.index,
+  });
+
   if (reserve) {
-    const newTotalATokenSupply = reserve.totalATokenSupply + userBalanceChange;
-
-    if (!isTreasury) {
-      const liquidityAsCollateral = userReserve?.usageAsCollateralEnabledOnUser
-        ? reserve.totalLiquidityAsCollateral + userBalanceChange
-        : reserve.totalLiquidityAsCollateral;
-
+    const totalATokenSupply = reserve.totalATokenSupply + userBalanceChange;
+    const totalLiquidityAsCollateral = userReserve.usageAsCollateralEnabledOnUser
+      ? reserve.totalLiquidityAsCollateral + userBalanceChange
+      : reserve.totalLiquidityAsCollateral;
+    if (isTreasury) {
+      // No underlying entered the pool. Pool.MintedToTreasury books the revenue.
+      context.Reserve.set({ ...reserve, totalATokenSupply, totalLiquidityAsCollateral });
+    } else {
       context.Reserve.set({
         ...reserve,
-        totalATokenSupply: newTotalATokenSupply,
+        totalATokenSupply,
         totalLiquidity: reserve.totalLiquidity + userBalanceChange,
         availableLiquidity: reserve.availableLiquidity + userBalanceChange,
         lifetimeLiquidity: reserve.lifetimeLiquidity + userBalanceChange,
         totalSupplies: reserve.totalSupplies + userBalanceChange,
-        totalLiquidityAsCollateral: liquidityAsCollateral,
+        totalLiquidityAsCollateral,
       });
-
-      // Update USD aggregates
-      await updateReserveUsdValues(
-        context,
-        reserveId,
-        underlyingAsset,
-        Number(event.block.timestamp)
-      );
-
-      await recordReserveParamsHistory(
-        context,
-        reserveId,
-        Number(event.block.timestamp),
-        event.transaction.hash,
-        Number(event.logIndex)
-      );
-    } else {
-      // Treasury mint. Only the aToken supply moves: no underlying entered the
-      // pool, so liquidity must not grow, and no user position is created.
-      // Revenue is booked by Pool.MintedToTreasury, which fires later in this
-      // same transaction and owns lifetimeReserveFactorAccrued - crediting it
-      // here as well would count the same premium twice.
-      context.Reserve.set({
-        ...reserve,
-        totalATokenSupply: newTotalATokenSupply,
-      });
-
-      await updateReserveUsdValues(
-        context,
-        reserveId,
-        underlyingAsset,
-        Number(event.block.timestamp)
-      );
-
-      await recordReserveParamsHistory(
-        context,
-        reserveId,
-        Number(event.block.timestamp),
-        event.transaction.hash,
-        Number(event.logIndex)
-      );
     }
+
+    await updateReserveUsdValues(context, reserveId, underlyingAsset, timestamp);
+    await recordReserveParamsHistory(
+      context,
+      reserveId,
+      timestamp,
+      event.transaction.hash,
+      Number(event.logIndex)
+    );
   }
 
-  if (!isTreasury) {
-    await syncUserReservePointsBaseline(
-      context,
-      userAddress,
-      reserveId,
-      Number(event.block.timestamp),
-      BigInt(event.block.number)
-    );
-    await updateDailySupplyHighwater(
-      context,
-      userAddress,
-      reserveId,
-      userBalanceChange,
-      Number(event.block.timestamp)
-    );
-    await awardDailySupplyPoints(
-      context,
-      userAddress,
-      Number(event.block.timestamp),
-      BigInt(event.block.number)
-    );
+  // Keep the USD balance current without awarding points for a fee mint.
+  await syncUserReservePointsBaseline(context, userAddress, reserveId, timestamp, blockNumber);
+  if (isDeposit) {
+    await updateDailySupplyHighwater(context, userAddress, reserveId, userBalanceChange, timestamp);
+    await awardDailySupplyPoints(context, userAddress, timestamp, blockNumber);
   }
 });
 
-AToken.Burn.handler(async ({ event, context }) => {
+AToken.Burn.handler(({ event, context }) =>
+  handleATokenDebit(context, event, event.params.value + event.params.balanceIncrease)
+);
+
+async function handleATokenDebit(
+  context: handlerContext,
+  event: AToken_Burn_event | AToken_Mint_event,
+  userBalanceChange: bigint
+) {
   await recordProtocolTransaction(
     context,
     event.transaction.hash,
@@ -263,7 +250,9 @@ AToken.Burn.handler(async ({ event, context }) => {
   const reserveId = `${underlyingAsset}-${poolId}`;
 
   // Check if this is a gateway withdrawal (use lowercase for consistent ID matching)
-  const burnFrom = normalizeAddress(event.params.from);
+  const burnFrom = normalizeAddress(
+    'from' in event.params ? event.params.from : event.params.onBehalfOf
+  );
   const pendingId = `${event.transaction.hash}:${underlyingAsset}:${burnFrom}`;
   const pendingWithdrawal = await context.PendingGatewayWithdrawal.get(pendingId);
 
@@ -275,9 +264,18 @@ AToken.Burn.handler(async ({ event, context }) => {
   const userReserveId = `${userAddress}-${reserveId}`;
 
   const reserve = await context.Reserve.get(reserveId);
-  let userReserve = await context.UserReserve.get(userReserveId);
-  let newScaledBalance = userReserve?.scaledATokenBalance || 0n;
-  let newCurrentBalance = userReserve?.currentATokenBalance || 0n;
+  const userReserve = await context.UserReserve.get(userReserveId);
+  const rounding = usesDirectionalRounding(poolId, event.block.number) ? 'floor' : 'half-up';
+  // Revenue collections consume fee aTokens before any ordinary deposit.
+  const fees = userReserve?.scaledTreasuryFees ?? 0n;
+  const oldScaledBalance = userReserve?.scaledATokenBalance ?? 0n;
+  // The gateway's rounded burn is relative to its own balance. The preceding
+  // transfer tells us exactly how many shares left the original holder.
+  const newScaledBalance = pendingWithdrawal
+    ? subtractBalance(oldScaledBalance, pendingWithdrawal.scaledAmount)
+    : applyTokenChange(oldScaledBalance, -userBalanceChange, event.params.index, rounding);
+  const scaledDebit = oldScaledBalance - newScaledBalance;
+  const newCurrentBalance = tokenBalance(newScaledBalance, event.params.index, rounding);
 
   await settlePointsForUser(
     context,
@@ -289,16 +287,10 @@ AToken.Burn.handler(async ({ event, context }) => {
   );
 
   if (userReserve) {
-    // Subgraph: userBalanceChange = value + balanceIncrease (total withdrawn)
-    const userBalanceChange = event.params.value + event.params.balanceIncrease;
-    const calculatedAmount = rayDiv(userBalanceChange, event.params.index);
-
-    newScaledBalance = userReserve.scaledATokenBalance - calculatedAmount;
-    newCurrentBalance = rayMul(newScaledBalance, event.params.index);
-
     context.UserReserve.set({
       ...userReserve,
       scaledATokenBalance: newScaledBalance,
+      scaledTreasuryFees: subtractBalance(fees, scaledDebit),
       currentATokenBalance: newCurrentBalance,
       liquidityRate: reserve?.liquidityRate || userReserve.liquidityRate,
       variableBorrowIndex: reserve?.variableBorrowIndex || userReserve.variableBorrowIndex,
@@ -325,8 +317,6 @@ AToken.Burn.handler(async ({ event, context }) => {
   });
 
   if (reserve) {
-    // Subgraph: userBalanceChange = value + balanceIncrease
-    const userBalanceChange = event.params.value + event.params.balanceIncrease;
     const liquidityAsCollateral = userReserve?.usageAsCollateralEnabledOnUser
       ? reserve.totalLiquidityAsCollateral - userBalanceChange
       : reserve.totalLiquidityAsCollateral;
@@ -336,7 +326,6 @@ AToken.Burn.handler(async ({ event, context }) => {
       totalATokenSupply: reserve.totalATokenSupply - userBalanceChange,
       availableLiquidity: reserve.availableLiquidity - userBalanceChange,
       totalLiquidity: reserve.totalLiquidity - userBalanceChange,
-      lifetimeWithdrawals: reserve.lifetimeWithdrawals + userBalanceChange,
       totalSupplies: reserve.totalSupplies - userBalanceChange,
       totalLiquidityAsCollateral: liquidityAsCollateral,
     });
@@ -358,66 +347,21 @@ AToken.Burn.handler(async ({ event, context }) => {
     );
   }
 
-  // Create RedeemUnderlying here for accurate user attribution
-  // This ensures gateway withdrawals are correctly attributed to the actual user whose aTokens were burned
-  const redeemId = `${event.transaction.hash}:${event.logIndex}:${userReserveId}`;
-  const existingRedeem = await context.RedeemUnderlying.get(redeemId);
-  if (!existingRedeem) {
-    const assetPriceUSD = await getAssetPriceUSD(
-      context,
-      underlyingAsset,
-      Number(event.block.timestamp)
-    );
-    context.RedeemUnderlying.set({
-      id: redeemId,
-      txHash: event.transaction.hash,
-      action: 'RedeemUnderlying',
-      pool_id: poolId,
-      user_id: userAddress,
-      to_id: userAddress,
-      reserve_id: reserveId,
-      userReserve_id: userReserveId,
-      amount: event.params.value + event.params.balanceIncrease,
-      timestamp: Number(event.block.timestamp),
-      assetPriceUSD,
-    });
-
-    context.ReserveTx.set({
-      id: redeemId,
-      txHash: event.transaction.hash,
-      kind: 'RedeemUnderlying',
-      reserve: reserveId,
-      user: userAddress,
-      // counterparty carries the burn recipient (event.params.target) to match
-      // the retired charts feed, which showed the withdrawal receiver.
-      counterparty: normalizeAddress(event.params.target),
-      onBehalfOf: undefined,
-      amount: event.params.value + event.params.balanceIncrease,
-      timestamp: Number(event.block.timestamp),
-      blockNumber: Number(event.block.number),
-      logIndex: Number(event.logIndex),
-    });
-
-    await updateDailyWithdrawHighwater(
-      context,
-      userAddress,
-      reserveId,
-      event.params.value + event.params.balanceIncrease,
-      Number(event.block.timestamp)
-    );
-    await awardDailyWithdrawPoints(
-      context,
-      userAddress,
-      Number(event.block.timestamp),
-      BigInt(event.block.number)
-    );
-
-    // Clean up pending gateway withdrawal
-    if (pendingWithdrawal) {
-      context.PendingGatewayWithdrawal.deleteUnsafe(pendingId);
-    }
+  // The token log alone cannot distinguish a withdrawal from a repayment
+  // with aTokens or a liquidation. The Pool emits the action after the debit.
+  context.PendingATokenDebit.set({
+    id: pendingATokenDebitId(event.transaction.hash, burnFrom, reserveId),
+    actualUser: userAddress,
+    logIndex: Number(event.logIndex),
+    eligibleAmount:
+      userReserve && fees > 0n
+        ? tokenBalance(subtractBalance(scaledDebit, fees), event.params.index, rounding)
+        : undefined,
+  });
+  if (pendingWithdrawal) {
+    context.PendingGatewayWithdrawal.deleteUnsafe(pendingId);
   }
-});
+}
 
 AToken.BalanceTransfer.handler(async ({ event, context }) => {
   await recordProtocolTransaction(
@@ -434,6 +378,9 @@ AToken.BalanceTransfer.handler(async ({ event, context }) => {
   const reserveId = `${subToken.underlyingAssetAddress}-${subToken.pool_id}`;
   const fromAddress = normalizeAddress(event.params.from);
   const toAddress = normalizeAddress(event.params.to);
+  // The token can emit BalanceTransfer without moving any scaled balance.
+  if (fromAddress === toAddress || event.params.value === 0n) return;
+
   const timestamp = Number(event.block.timestamp);
   const blockNumber = BigInt(event.block.number);
 
@@ -446,6 +393,7 @@ AToken.BalanceTransfer.handler(async ({ event, context }) => {
       reserve: subToken.underlyingAssetAddress,
       gateway: toAddress,
       actualUser: fromAddress,
+      scaledAmount: event.params.value,
     });
     return;
   }
@@ -458,13 +406,13 @@ AToken.BalanceTransfer.handler(async ({ event, context }) => {
 
   let fromUserReserve = await context.UserReserve.get(fromUserReserveId);
   if (!fromUserReserve && fromAddress !== ZERO_ADDRESS && !isFromGateway) {
-    await getOrCreateUser(context, fromAddress);
     fromUserReserve = {
       id: fromUserReserveId,
       pool_id: subToken.pool_id,
       user_id: fromAddress,
       reserve_id: reserveId,
       scaledATokenBalance: 0n,
+      scaledTreasuryFees: 0n,
       currentATokenBalance: 0n,
       scaledDebt: 0n,
       currentDebt: 0n,
@@ -473,19 +421,18 @@ AToken.BalanceTransfer.handler(async ({ event, context }) => {
       usageAsCollateralEnabledOnUser: false,
       lastUpdateTimestamp: timestamp,
     };
-    await addReserveToUserList(context, fromAddress, reserveId, timestamp);
   }
 
   let toUserReserve = await context.UserReserve.get(toUserReserveId);
   // Skip creating user/reserve for gateway addresses - they are intermediaries
   if (!toUserReserve && toAddress !== ZERO_ADDRESS && !isToGateway) {
-    await getOrCreateUser(context, toAddress);
     toUserReserve = {
       id: toUserReserveId,
       pool_id: subToken.pool_id,
       user_id: toAddress,
       reserve_id: reserveId,
       scaledATokenBalance: 0n,
+      scaledTreasuryFees: 0n,
       currentATokenBalance: 0n,
       scaledDebt: 0n,
       currentDebt: 0n,
@@ -494,79 +441,69 @@ AToken.BalanceTransfer.handler(async ({ event, context }) => {
       usageAsCollateralEnabledOnUser: false,
       lastUpdateTimestamp: timestamp,
     };
-    await addReserveToUserList(context, toAddress, reserveId, timestamp);
   }
 
-  // Settle points for real users, not gateway contracts
+  // A fee mint can create the position before the user's first real transfer.
   if (fromAddress !== ZERO_ADDRESS && !isFromGateway) {
+    await getOrCreateUser(context, fromAddress);
+    await addReserveToUserList(context, fromAddress, reserveId, timestamp);
     await settlePointsForUser(context, fromAddress, reserveId, timestamp, blockNumber, {
       ignoreCooldown: true,
     });
   }
   if (toAddress !== ZERO_ADDRESS && !isToGateway) {
+    await getOrCreateUser(context, toAddress);
+    await addReserveToUserList(context, toAddress, reserveId, timestamp);
     await settlePointsForUser(context, toAddress, reserveId, timestamp, blockNumber, {
       ignoreCooldown: true,
     });
   }
 
   const scaledAmount = event.params.value;
-  const currentAmount = rayMul(event.params.value, event.params.index);
+  const index = event.params.index;
+  const rounding = usesDirectionalRounding(subToken.pool_id, event.block.number)
+    ? 'floor'
+    : 'half-up';
+  const currentAmount = tokenBalance(scaledAmount, index, rounding);
 
-  if (toUserReserve) {
+  // BalanceTransfer already reports shares. Round each holder's final balance
+  // once so sending the last share also clears the current balance and history.
+  function recordTransfer(
+    position: UserReserve,
+    scaledATokenBalance: bigint,
+    scaledTreasuryFees: bigint
+  ) {
+    const currentATokenBalance = tokenBalance(scaledATokenBalance, index, rounding);
     context.UserReserve.set({
-      ...toUserReserve,
-      scaledATokenBalance: toUserReserve.scaledATokenBalance + scaledAmount,
-      currentATokenBalance: toUserReserve.currentATokenBalance + currentAmount,
+      ...position,
+      scaledATokenBalance,
+      scaledTreasuryFees,
+      currentATokenBalance,
       lastUpdateTimestamp: timestamp,
     });
-  }
-
-  if (fromUserReserve) {
-    const newScaledBalance =
-      fromUserReserve.scaledATokenBalance > scaledAmount
-        ? fromUserReserve.scaledATokenBalance - scaledAmount
-        : 0n;
-    const newCurrentBalance =
-      fromUserReserve.currentATokenBalance > currentAmount
-        ? fromUserReserve.currentATokenBalance - currentAmount
-        : 0n;
-
-    context.UserReserve.set({
-      ...fromUserReserve,
-      scaledATokenBalance: newScaledBalance,
-      currentATokenBalance: newCurrentBalance,
-      lastUpdateTimestamp: timestamp,
+    context.ATokenBalanceHistoryItem.set({
+      id: `${position.id}:${event.transaction.hash}:${event.logIndex}`,
+      userReserve_id: position.id,
+      timestamp,
+      scaledATokenBalance,
+      currentATokenBalance,
+      index,
     });
   }
 
   if (toUserReserve) {
-    const toHistoryId = `${toUserReserveId}:${event.transaction.hash}:${event.logIndex}`;
-    context.ATokenBalanceHistoryItem.set({
-      id: toHistoryId,
-      userReserve_id: toUserReserveId,
-      timestamp,
-      scaledATokenBalance: toUserReserve.scaledATokenBalance + scaledAmount,
-      currentATokenBalance: toUserReserve.currentATokenBalance + currentAmount,
-      index: event.params.index,
-    });
+    recordTransfer(
+      toUserReserve,
+      toUserReserve.scaledATokenBalance + scaledAmount,
+      toUserReserve.scaledTreasuryFees
+    );
   }
-
   if (fromUserReserve) {
-    const fromHistoryId = `${fromUserReserveId}:${event.transaction.hash}:${event.logIndex}`;
-    context.ATokenBalanceHistoryItem.set({
-      id: fromHistoryId,
-      userReserve_id: fromUserReserveId,
-      timestamp,
-      scaledATokenBalance:
-        fromUserReserve.scaledATokenBalance > scaledAmount
-          ? fromUserReserve.scaledATokenBalance - scaledAmount
-          : 0n,
-      currentATokenBalance:
-        fromUserReserve.currentATokenBalance > currentAmount
-          ? fromUserReserve.currentATokenBalance - currentAmount
-          : 0n,
-      index: event.params.index,
-    });
+    recordTransfer(
+      fromUserReserve,
+      subtractBalance(fromUserReserve.scaledATokenBalance, scaledAmount),
+      subtractBalance(fromUserReserve.scaledTreasuryFees, scaledAmount)
+    );
   }
 
   if (fromAddress !== ZERO_ADDRESS) {
@@ -757,6 +694,12 @@ VariableDebtToken.PriceObserved.handler(async ({ event, context }) => {
 // ============================================
 
 VariableDebtToken.Mint.handler(async ({ event, context }) => {
+  // The debt token also emits Mint for a repayment smaller than accrued interest.
+  const userBalanceChange = event.params.value - event.params.balanceIncrease;
+  if (userBalanceChange < 0n) {
+    return handleRepayment(context, event, -userBalanceChange);
+  }
+
   await recordProtocolTransaction(
     context,
     event.transaction.hash,
@@ -785,6 +728,7 @@ VariableDebtToken.Mint.handler(async ({ event, context }) => {
       user_id: userAddress,
       reserve_id: reserveId,
       scaledATokenBalance: 0n,
+      scaledTreasuryFees: 0n,
       currentATokenBalance: 0n,
       scaledDebt: 0n,
       currentDebt: 0n,
@@ -793,9 +737,9 @@ VariableDebtToken.Mint.handler(async ({ event, context }) => {
       usageAsCollateralEnabledOnUser: false,
       lastUpdateTimestamp: Number(event.block.timestamp),
     };
-    await addReserveToUserList(context, userAddress, reserveId, Number(event.block.timestamp));
   }
 
+  await addReserveToUserList(context, userAddress, reserveId, Number(event.block.timestamp));
   await settlePointsForUser(
     context,
     userAddress,
@@ -805,12 +749,16 @@ VariableDebtToken.Mint.handler(async ({ event, context }) => {
     { ignoreCooldown: true }
   );
 
-  // Subgraph: userBalanceChange = value - balanceIncrease (actual borrow)
-  const userBalanceChange = event.params.value - event.params.balanceIncrease;
-  const calculatedAmount = rayDiv(userBalanceChange, event.params.index);
-
-  const newScaledDebt = userReserve.scaledDebt + calculatedAmount;
-  const newCurrentDebt = rayMul(newScaledDebt, event.params.index);
+  const rounding = usesDirectionalRounding(poolId, event.block.number) ? 'ceil' : 'half-up';
+  const index = event.params.index;
+  const newScaledDebt = applyTokenChange(
+    userReserve.scaledDebt,
+    userBalanceChange,
+    index,
+    rounding
+  );
+  const calculatedAmount = newScaledDebt - userReserve.scaledDebt;
+  const newCurrentDebt = tokenBalance(newScaledDebt, index, rounding);
 
   context.UserReserve.set({
     ...userReserve,
@@ -823,9 +771,9 @@ VariableDebtToken.Mint.handler(async ({ event, context }) => {
 
   if (reserve) {
     const newReserveScaledDebt = reserve.totalScaledDebt + calculatedAmount;
-    const newReserveCurrentDebt = rayMul(newReserveScaledDebt, event.params.index);
+    const newReserveCurrentDebt = tokenBalance(newReserveScaledDebt, index, rounding);
     const newLifetimeScaledDebt = reserve.lifetimeScaledDebt + calculatedAmount;
-    const newLifetimeCurrentDebt = rayMul(newLifetimeScaledDebt, event.params.index);
+    const newLifetimeCurrentDebt = tokenBalance(newLifetimeScaledDebt, index, rounding);
 
     context.Reserve.set({
       ...reserve,
@@ -855,7 +803,7 @@ VariableDebtToken.Mint.handler(async ({ event, context }) => {
   }
 
   const user = await context.User.get(userAddress);
-  if (user && userReserve.scaledDebt === 0n) {
+  if (user && userReserve.scaledDebt === 0n && newScaledDebt > 0n) {
     context.User.set({
       ...user,
       borrowedReservesCount: user.borrowedReservesCount + 1,
@@ -894,7 +842,15 @@ VariableDebtToken.Mint.handler(async ({ event, context }) => {
   );
 });
 
-VariableDebtToken.Burn.handler(async ({ event, context }) => {
+VariableDebtToken.Burn.handler(({ event, context }) =>
+  handleRepayment(context, event, event.params.value + event.params.balanceIncrease)
+);
+
+async function handleRepayment(
+  context: handlerContext,
+  event: VariableDebtToken_Burn_event | VariableDebtToken_Mint_event,
+  userBalanceChange: bigint
+) {
   await recordProtocolTransaction(
     context,
     event.transaction.hash,
@@ -909,11 +865,13 @@ VariableDebtToken.Burn.handler(async ({ event, context }) => {
   const underlyingAsset = subToken.underlyingAssetAddress;
   const poolId = subToken.pool_id;
   const reserveId = `${underlyingAsset}-${poolId}`;
-  const userAddress = normalizeAddress(event.params.from);
+  const userAddress = normalizeAddress(
+    'from' in event.params ? event.params.from : event.params.onBehalfOf
+  );
   const userReserveId = `${userAddress}-${reserveId}`;
 
   const reserve = await context.Reserve.get(reserveId);
-  let userReserve = await context.UserReserve.get(userReserveId);
+  const userReserve = await context.UserReserve.get(userReserveId);
   if (!userReserve) return;
 
   await settlePointsForUser(
@@ -925,12 +883,15 @@ VariableDebtToken.Burn.handler(async ({ event, context }) => {
     { ignoreCooldown: true }
   );
 
-  // Subgraph: userBalanceChange = value + balanceIncrease (total repayment)
-  const userBalanceChange = event.params.value + event.params.balanceIncrease;
-  const calculatedAmount = rayDiv(userBalanceChange, event.params.index);
-
-  const newScaledDebt = userReserve.scaledDebt - calculatedAmount;
-  const newCurrentDebt = rayMul(newScaledDebt, event.params.index);
+  const rounding = usesDirectionalRounding(poolId, event.block.number) ? 'ceil' : 'half-up';
+  const index = event.params.index;
+  const newScaledDebt = applyTokenChange(
+    userReserve.scaledDebt,
+    -userBalanceChange,
+    index,
+    rounding
+  );
+  const newCurrentDebt = tokenBalance(newScaledDebt, index, rounding);
 
   context.UserReserve.set({
     ...userReserve,
@@ -942,8 +903,10 @@ VariableDebtToken.Burn.handler(async ({ event, context }) => {
   });
 
   if (reserve) {
-    const newReserveScaledDebt = reserve.totalScaledDebt - calculatedAmount;
-    const newReserveCurrentDebt = rayMul(newReserveScaledDebt, event.params.index);
+    // Rounding on one borrower's final repayment must leave other debts intact.
+    const scaledRepaid = userReserve.scaledDebt - newScaledDebt;
+    const newReserveScaledDebt = subtractBalance(reserve.totalScaledDebt, scaledRepaid);
+    const newReserveCurrentDebt = tokenBalance(newReserveScaledDebt, index, rounding);
 
     context.Reserve.set({
       ...reserve,
@@ -988,7 +951,7 @@ VariableDebtToken.Burn.handler(async ({ event, context }) => {
     BigInt(event.block.number)
   );
 
-  if (newScaledDebt === 0n) {
+  if (userReserve.scaledDebt > 0n && newScaledDebt === 0n) {
     const user = await context.User.get(userAddress);
     if (user && user.borrowedReservesCount > 0) {
       context.User.set({
@@ -997,23 +960,7 @@ VariableDebtToken.Burn.handler(async ({ event, context }) => {
       });
     }
   }
-
-  await updateDailyRepayHighwater(
-    context,
-    userAddress,
-    reserveId,
-    userBalanceChange,
-    Number(event.block.timestamp)
-  );
-  await awardDailyRepayPoints(
-    context,
-    userAddress,
-    Number(event.block.timestamp),
-    BigInt(event.block.number)
-  );
-});
-// ============================================
-// ============================================
+}
 
 VariableDebtToken.BorrowAllowanceDelegated.handler(async ({ event, context }) => {
   const fromUser = normalizeAddress(event.params.fromUser);
@@ -1172,52 +1119,6 @@ async function updateDailyBorrowHighwater(
   context.UserDailyActivity.set({
     ...activity,
     dailyBorrowUsdHighwater: activity.dailyBorrowUsdHighwater + amountUsd,
-    updatedAt: timestamp,
-  });
-}
-
-async function updateDailyRepayHighwater(
-  context: handlerContext,
-  userId: string,
-  reserveId: string,
-  amount: bigint,
-  timestamp: number
-): Promise<void> {
-  const reserve = await context.Reserve.get(reserveId);
-  if (!reserve) return;
-
-  const amountTokens = toDecimal(amount, reserve.decimals);
-  const priceUsd = await getAssetPriceUSD(context, reserve.underlyingAsset, timestamp);
-  const amountUsd = amountTokens * priceUsd;
-  const day = Math.floor(timestamp / 86400);
-  const activity = await getOrCreateUserDailyActivity(context, userId, day, timestamp);
-
-  context.UserDailyActivity.set({
-    ...activity,
-    dailyRepayUsdHighwater: activity.dailyRepayUsdHighwater + amountUsd,
-    updatedAt: timestamp,
-  });
-}
-
-async function updateDailyWithdrawHighwater(
-  context: handlerContext,
-  userId: string,
-  reserveId: string,
-  amount: bigint,
-  timestamp: number
-): Promise<void> {
-  const reserve = await context.Reserve.get(reserveId);
-  if (!reserve) return;
-
-  const amountTokens = toDecimal(amount, reserve.decimals);
-  const priceUsd = await getAssetPriceUSD(context, reserve.underlyingAsset, timestamp);
-  const amountUsd = amountTokens * priceUsd;
-  const day = Math.floor(timestamp / 86400);
-  const activity = await getOrCreateUserDailyActivity(context, userId, day, timestamp);
-
-  context.UserDailyActivity.set({
-    ...activity,
-    dailyWithdrawUsdHighwater: activity.dailyWithdrawUsdHighwater + amountUsd,
     updatedAt: timestamp,
   });
 }

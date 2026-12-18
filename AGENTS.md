@@ -26,7 +26,7 @@ pnpm run local:docker:up           # start local Postgres (Docker Desktop requir
 pnpm run codegen                   # regenerate generated/ after config.yaml or schema.graphql edits
 pnpm run dev                       # run local indexer with hot reload
 pnpm run type-check                # codegen + tsc --noEmit
-pnpm run format / lint / lint:fix  # prettier / eslint (see eslint.config.js)
+pnpm run format / lint / lint:fix  # Biome (see biome.json)
 ```
 
 Testing (Node's built-in `node:test`, compiled first via `tsc`):

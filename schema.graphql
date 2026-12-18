@@ -469,6 +469,8 @@ type UserReserve {
   user_id: String! @index
   usageAsCollateralEnabledOnUser: Boolean!
   scaledATokenBalance: BigInt!
+  # Part of scaledATokenBalance minted as fees and excluded from deposit points.
+  scaledTreasuryFees: BigInt!
   currentATokenBalance: BigInt!
   scaledDebt: BigInt!
   currentDebt: BigInt!
@@ -1006,6 +1008,18 @@ type PendingGatewayWithdrawal {
   reserve: String!
   gateway: String!
   actualUser: String
+  # The transfer reports the owner's exact shares. The gateway burns its own balance.
+  scaledAmount: BigInt!
+}
+
+# A token debit precedes the Pool event that identifies the action. Match by
+# transaction, token holder and market. Keep the actual owner for gateways.
+type PendingATokenDebit {
+  id: ID!
+  actualUser: String!
+  logIndex: Int!
+  # Only present when part of the balance came from protocol fees.
+  eligibleAmount: BigInt
 }
 
 # Dust Token Tracking
