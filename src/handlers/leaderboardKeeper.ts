@@ -387,18 +387,6 @@ indexer.onEvent(
       return;
     }
 
-    // Backfill gate: skip the HEAVY reserve sweep for a mid-epoch keeper settlement
-    // in a closed past epoch — for reserve users that accrual is recaptured by later
-    // balance changes + the gap settlement, so the mid-epoch pass is redundant.
-    //
-    // BUT a pure-VP user (no lending reserves) must still settle here: veDUST events
-    // do not accrue points, so for a closed past epoch the keeper UserSettled is the
-    // ONLY ungated touch that can credit their VP decay tail (e.g. a lock that
-    // decayed in epoch N whose owner had no other event in N — there is no later
-    // balance change to recapture it). The pure-VP path is cheap (empty reserve
-    // loop, no eth_call) and idempotent via the per-(user,epoch) accrual cursor, so
-    // running it even mid-epoch is safe. The raw event above is recorded regardless.
-
     await settlePointsForAllReserves(phaseContext, userId, timestamp, blockNumber, {
       ignoreCooldown: true,
     });

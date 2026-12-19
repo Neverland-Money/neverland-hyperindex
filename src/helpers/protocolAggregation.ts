@@ -3,8 +3,10 @@
  * Calculates protocol-wide USD totals from Reserve data
  */
 
-import type { EvmOnEventContext as handlerContext } from 'envio';
+import type { EvmOnEventContext as handlerContext, Reserve } from 'envio';
 import { ensureAssetPrice } from '../handlers/shared';
+import { RAY, rayDiv, tokenBalance } from './math';
+import { usesDirectionalRounding } from './constants';
 
 /**
  * Updates ProtocolStats USD aggregates by summing across all Reserves
@@ -54,9 +56,29 @@ export interface ReserveUsdDelta {
   revenueUsd?: { deltaProtocolUsd: number; deltaSupplyUsd: number };
 }
 
-export function reserveUtilization(total: bigint, available: bigint): number {
-  if (total <= 0n) return 0;
-  return Number(((total - available) * 100000000n) / total) / 1e8;
+/**
+ * DefaultReserveInterestRateStrategy.borrowUsageRatio, in token units for
+ * reserves and USD E8 for aggregates. Cash can exceed rounded token supply.
+ */
+export function computeUtilizationRate(debt: bigint, available: bigint): number {
+  if (debt < 0n || available < 0n) return 0;
+  return Number(rayDiv(debt, available + debt)) / Number(RAY);
+}
+
+// A debt mint or burn can precede ReserveDataUpdated. Conversely a supply can
+// advance the reserve index without a debt event. Both values use the same
+// scaled shares, so the nondecreasing borrow index makes the larger one newer.
+export function latestVariableDebt(
+  balance: Pick<Reserve, 'totalScaledDebt' | 'totalCurrentDebt' | 'variableBorrowIndex'>,
+  poolId: string,
+  blockNumber: number
+): bigint {
+  const debtAtIndex = tokenBalance(
+    balance.totalScaledDebt,
+    balance.variableBorrowIndex,
+    usesDirectionalRounding(poolId, blockNumber) ? 'ceil' : 'half-up'
+  );
+  return debtAtIndex > balance.totalCurrentDebt ? debtAtIndex : balance.totalCurrentDebt;
 }
 
 /**
@@ -67,8 +89,9 @@ export async function updateReserveUsdValues(
   context: handlerContext,
   reserveId: string,
   underlyingAsset: string,
-  timestamp: number
+  block: { number: number; timestamp: number }
 ): Promise<void> {
+  const timestamp = block.timestamp;
   const reserve = await context.Reserve.get(reserveId);
   if (!reserve) return;
 
@@ -79,7 +102,10 @@ export async function updateReserveUsdValues(
   const priceUsd = Number(priceE8) / 1e8;
   const decimals = reserve.decimals;
 
-  const utilizationRate = reserveUtilization(reserve.totalLiquidity, reserve.availableLiquidity);
+  const utilizationRate = computeUtilizationRate(
+    latestVariableDebt(reserve, reserve.pool_id, block.number),
+    reserve.availableLiquidity
+  );
 
   // Update Reserve price and utilization fields
   context.Reserve.set({
@@ -177,30 +203,6 @@ export async function updateReserveUsdValues(
   if (appliedToProtocol) {
     await updatePoolStatsIncremental(context, reserve.pool_id, delta, timestamp);
   }
-}
-
-/**
- * Borrows over supplies for an aggregate scope, as a 0..1 fraction.
- *
- * Uses the E8 integers rather than the USD floats, so PoolStats and
- * ProtocolStats derive their rate identically and a market's rate is directly
- * comparable to the protocol's. Doing it in float USD instead would drift from
- * the integer totals as a market grows.
- *
- * Not comparable to `Reserve.utilizationRate`, which divides
- * `totalLiquidity - availableLiquidity` by `totalLiquidity` while this divides
- * debt by aToken supply. Those bases genuinely diverge — a flash loan credits
- * `availableLiquidity` and `totalATokenSupply` but not `totalLiquidity` — so
- * the two must not be mixed in one chart or reconciled against each other.
- *
- * Either side at or below zero yields 0: an empty market is 0% utilized, and
- * the incremental accounting can leave a dust-level negative total when the
- * last position in a market is closed. That applies to borrows as much as to
- * supplies, and a negative rate is never a meaningful answer.
- */
-export function computeUtilizationRate(borrowsE8: bigint, suppliesE8: bigint): number {
-  if (suppliesE8 <= 0n || borrowsE8 <= 0n) return 0;
-  return Number((borrowsE8 * 100000000n) / suppliesE8) / 1e8;
 }
 
 /**
@@ -333,7 +335,7 @@ export async function updateProtocolStatsIncremental(
     combinedBorrowsE8: updatedCombinedBorrowsE8,
     combinedAvailableE8: updatedCombinedAvailableE8,
     combinedTvlE8: updatedCombinedSuppliesE8,
-    utilizationRate: computeUtilizationRate(updatedBorrowsE8, updatedSuppliesE8),
+    utilizationRate: computeUtilizationRate(updatedBorrowsE8, updatedAvailableE8),
     protocolRevenueUsd: updatedProtocolRevenueUsd,
     supplyRevenueUsd: updatedSupplyRevenueUsd,
     totalRevenueUsd: updatedTotalRevenueUsd,
@@ -414,7 +416,7 @@ export async function updatePoolStatsIncremental(
     borrowsE8,
     availableE8,
     tvlE8: suppliesE8,
-    utilizationRate: computeUtilizationRate(borrowsE8, suppliesE8),
+    utilizationRate: computeUtilizationRate(borrowsE8, availableE8),
     protocolRevenueUsd,
     supplyRevenueUsd,
     totalRevenueUsd,

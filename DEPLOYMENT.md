@@ -8,14 +8,13 @@ Runtime is Node **22.18.0** (`.nvmrc`), package manager **pnpm 10**, Envio **3.2
 
 ---
 
-## TL;DR
+## Choose a deployment path
 
-```bash
-git pull
-cp .env.production .env        # first time only, then fill in the real secrets
-pnpm run prod:up               # or prod:up:tunnel to also expose the Cloudflare tunnel
-pnpm run prod:progress         # verify it is advancing
-```
+- **Existing V2 installation** — follow the [isolated V3 migration](#migrate-from-v2-to-v3).
+  Leave the serving checkout, database and Hasura metadata intact.
+- **Empty installation** — use the [first-time setup](#first-time).
+- **Existing V3 installation** — use the [routine update](#routine-v3-update)
+  only if the schema, stored data and service configuration remain compatible.
 
 The container itself runs `pnpm install --frozen-lockfile && pnpm run codegen && pnpm run start`.
 **There is no manual patch step and no build step** — see below.
@@ -37,9 +36,6 @@ stock V3.21 fetched blocks 1–300, held at heights 301, 305 and 309, fetched 30
 and then flushed 311–315. With throttling off it issued nine follow-up log queries
 instead of two. Both runs wrote all 315 rows. This experiment measures RPC query
 behavior only. Use `pnpm run prod:progress` to monitor actual HyperSync requests.
-
-Use a separate, empty database and isolated Hasura metadata for a V3 migration.
-Keep the existing V2 instance available until parity and the cutover are verified.
 
 ---
 
@@ -170,6 +166,29 @@ Copy `.env.production` to `.env` and fill in secrets. Only `environment:` entrie
 
 ## 4. Deploy
 
+### Migrate from V2 to V3
+
+The indexer mounts its checkout at `/app`. Pulling V3 into the serving V2
+checkout would start V3 against V2 storage on the next restart. Keep V2 serving.
+Do not use `prod:deploy`, `prod:up`, `prod:update`, `prod:restart:indexer`,
+`prod:upgrade` or `prod:resync` on that stack for this migration.
+
+1. In `neverland-hyperindex-ops`, confirm the live origin and identify the idle
+   color. Verify that each color already has its own checkout in
+   `/opt/neverland/apps/indexer-<color>`. The script updates the idle checkout.
+   Each color has its own Compose project, Postgres volume and Hasura instance,
+   with metadata stored in that color's database.
+2. Use `bluegreen.sh deploy <v3-ref> --expect <idle-color>` without
+   `--auto-flip`. Check the target before confirming. This resets the idle
+   color's volume. Replay from the configured start blocks with
+   `PREFILL_HISTORIC_EPOCHS=true`.
+3. Wait for the candidate to reach head and pass `bluegreen.sh validate`.
+   Check the [expected changes and SQL invariants](#treasury-balances) below.
+   At a common block, reconcile the lending and points differences and verify
+   frozen Tide scores. Check the candidate's GraphQL queries before switching.
+4. Switch traffic only after validation passes and all differences are explained.
+   Keep the V2 color available for [rollback](#rollback).
+
 ### Rollback
 
 Keep the previous color and its database intact until validation is complete.
@@ -185,8 +204,14 @@ idle color from the configured start blocks with historical prefill enabled. A r
 alone leaves the missing credits in the database. Keep the active color serving until
 the candidate catches up and passes the usual `neverland-hyperindex-ops` validation.
 
-For this release, pass the following expected changes to `bluegreen.sh validate`
-in `neverland-hyperindex-ops`. The default tolerance for undeclared tables is five rows.
+`bluegreen.sh validate` compares table row counts with a default tolerance of
+five rows for live activity. It cannot detect value changes under the same IDs.
+Against V2 at `be68ba2`, use `--expect-change none`. At block 132,060,000 all
+shared table counts matched, including the 15 changed `Reserve` rows and 214
+corrected `User` counters. The new `PendingReserveCash` table must be empty.
+
+If the serving version predates the treasury balance fix in #19, the following
+tables can also change in size. Declare these exceptions only for that upgrade.
 
 ```text
 --expect-change ATokenBalanceHistoryItem,UserReserve,UserReservePoints,RedeemUnderlying,ReserveTx
@@ -296,6 +321,9 @@ published draw inputs and results.
 
 ### First time
 
+Use an empty installation. For an existing V2 stack, follow the
+[isolated migration](#migrate-from-v2-to-v3) instead.
+
 ```bash
 git clone <repo> && cd neverland-hyperindex
 cp .env.production .env && $EDITOR .env     # fill secrets
@@ -303,15 +331,19 @@ pnpm run prod:up                            # postgres + hasura + indexer
 pnpm run prod:up:tunnel                     # add the public Cloudflare tunnel
 ```
 
-### Update to a new commit
+### Routine V3 update
+
+These commands reuse the current storage and container environment. Use them
+only for compatible V3 code changes that require no replay. For V2, follow the
+[isolated migration](#migrate-from-v2-to-v3).
 
 ```bash
 git pull
 pnpm run prod:restart:indexer   # re-runs install + codegen + start inside the container
 ```
 
-Use `pnpm run prod:upgrade` (`zero-downtime-update.sh`) for the blue/green path when the schema
-is unchanged.
+`pnpm run prod:upgrade` (`zero-downtime-update.sh`) swaps volumes and stops the
+serving stack. It cannot preserve a running V2 color for rollback.
 
 ### Full resync (destroys the database)
 

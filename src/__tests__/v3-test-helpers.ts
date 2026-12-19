@@ -16,7 +16,6 @@ import { lookupContractRegister, lookupHandler } from '../handlers/registry';
 
 export const CHAIN_ID = 143;
 const DEFAULT_ADDRESS = '0x1111111111111111111111111111111111111111';
-const CHAIN_START_BLOCK = 32587107;
 
 export type EntityRow = { readonly id: string } & Record<string, any>;
 type Snapshot = Map<string, Map<string, EntityRow>>;
@@ -44,10 +43,6 @@ export async function getRegisteredContractRegister(contractName: string, eventN
   return register as AnyHandler;
 }
 
-// ---------------------------------------------------------------------------
-// Block numbers
-// ---------------------------------------------------------------------------
-
 // A cash withdrawal emits the token debit first, then Pool.Withdraw in the same transaction.
 export async function processCashWithdrawal(
   mockDb: MockDb,
@@ -71,25 +66,6 @@ export async function processCashWithdrawal(
   });
   return TestHelpers.Pool.Withdraw.processEvent({ event, mockDb: debited });
 }
-
-function loadContractStartBlocks(): Map<string, number> {
-  const starts = new Map<string, number>();
-  const config = fs.readFileSync(path.join(process.cwd(), 'config.yaml'), 'utf8');
-  let currentContract: string | undefined;
-  for (const line of config.split('\n')) {
-    const contract = line.match(/^ {6}- name:\s*(\S+)\s*$/);
-    if (contract) {
-      currentContract = contract[1];
-      starts.set(currentContract, CHAIN_START_BLOCK);
-      continue;
-    }
-    const startBlock = line.match(/^ {8}start_block:\s*(\d+)\s*$/);
-    if (currentContract && startBlock) starts.set(currentContract, Number(startBlock[1]));
-  }
-  return starts;
-}
-
-const CONTRACT_START_BLOCKS = loadContractStartBlocks();
 
 // ---------------------------------------------------------------------------
 // Event parameter defaults
@@ -116,7 +92,8 @@ function loadEventParamDefaults(): Map<string, Record<string, unknown>> {
   const out = new Map<string, Record<string, unknown>>();
   const config = fs.readFileSync(path.join(process.cwd(), 'config.yaml'), 'utf8');
   let currentContract: string | undefined;
-  for (const line of config.split('\n')) {
+  const lines = config.split('\n');
+  for (const [index, line] of lines.entries()) {
     const contract = line.match(/^ {6}- name:\s*(\S+)\s*$/);
     if (contract) {
       currentContract = contract[1];
@@ -134,27 +111,14 @@ function loadEventParamDefaults(): Map<string, Record<string, unknown>> {
       const value = defaultForType(parts[0]);
       if (value !== undefined) defaults[parts[parts.length - 1]] = value;
     }
-    out.set(`${currentContract}.${event[1]}`, defaults);
+    // Overloaded signatures can have different names in the handler registry.
+    const alias = lines[index + 1]?.match(/^\s+name:\s*(\w+)\s*$/)?.[1];
+    out.set(`${currentContract}.${alias ?? event[1]}`, defaults);
   }
   return out;
 }
 
 const EVENT_PARAM_DEFAULTS = loadEventParamDefaults();
-
-/**
- * An event below its contract's `start_block` is filtered out before reaching the handler, so
- * a small literal block number in a test is rebased above that floor rather than dropped.
- */
-export function normalizeTestBlockNumber(
-  blockNumber: number | undefined,
-  contractName?: string
-): number {
-  const startBlock = contractName
-    ? (CONTRACT_START_BLOCKS.get(contractName) ?? CHAIN_START_BLOCK)
-    : CHAIN_START_BLOCK;
-  if (blockNumber === undefined) return startBlock;
-  return blockNumber < startBlock ? startBlock + blockNumber : blockNumber;
-}
 
 // ---------------------------------------------------------------------------
 // MockDb
@@ -305,6 +269,7 @@ function makeEvent(event: MockEvent) {
     srcAddress: event.srcAddress ?? DEFAULT_ADDRESS,
     logIndex: event.logIndex ?? 0,
     chainId: CHAIN_ID,
+    // Direct handler tests use literal heights for history IDs and pre-launch behavior.
     block: { timestamp: 0, hash: '0x', number: 0, ...(event.block ?? {}) },
     transaction: { hash: '0x', from: undefined, ...(event.transaction ?? {}) },
   };
@@ -333,6 +298,7 @@ async function runSimulation(events: readonly MockEvent[], mockDb: MockDb): Prom
   const snapshot = copy(mockDb.__snapshot);
   const context = makeContext(snapshot);
   const preloadContext = makeContext(snapshot, true);
+  const batch = [];
   for (const raw of events) {
     const handler = lookupHandler(raw.contract, raw.event);
     if (!handler) {
@@ -347,10 +313,14 @@ async function runSimulation(events: readonly MockEvent[], mockDb: MockDb): Prom
     if (register) {
       await register({ event, context: makeRegisterContext([]) });
     }
-    // Production runs every handler twice: a concurrent preload pass that only reads (writes
-    // are no-ops), then the sequential pass that writes. Cases assert on the result of the
-    // second, but the first is what exercises the `isPreload` guards.
-    await handler({ event, context: preloadContext });
+    batch.push({ handler, event });
+  }
+  // Envio tolerates preload failures on the starting snapshot. Only the ordered
+  // pass can rely on earlier writes, and its failures must reach the test.
+  await Promise.allSettled(
+    batch.map(async ({ handler, event }) => handler({ event, context: preloadContext }))
+  );
+  for (const { handler, event } of batch) {
     await handler({ event, context });
   }
   return new MockDb(snapshot);

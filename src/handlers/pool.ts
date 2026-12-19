@@ -9,8 +9,7 @@ import {
   recordProtocolTransaction,
   getOrCreateUser,
   getAssetPriceUSD,
-  getReserveNormalizedIncome,
-  getReserveNormalizedVariableDebt,
+  maybeStoreEpochEndReserveSnapshot,
   addReserveToUserList,
   getOrCreateProtocolStats,
   getOrCreateUserDailyActivity,
@@ -23,7 +22,11 @@ import {
 import { calculateGrowth, toDecimal } from '../helpers/math';
 import { getCurrentDay } from '../helpers/points';
 import { getHistoryEntityId } from '../helpers/entityHelpers';
-import { reserveUtilization, updateReserveUsdValues } from '../helpers/protocolAggregation';
+import {
+  computeUtilizationRate,
+  latestVariableDebt,
+  updateReserveUsdValues,
+} from '../helpers/protocolAggregation';
 import { normalizeAddress, FLASH_LOAN_PREMIUM_TO_TREASURY_BLOCK } from '../helpers/constants';
 
 async function resolvePoolId(context: handlerContext, contractAddress: string): Promise<string> {
@@ -128,99 +131,6 @@ async function updateUsageAsCollateral(
   }
 }
 
-async function maybeStoreEpochEndReserveSnapshot(
-  context: handlerContext,
-  reserve: {
-    variableBorrowRate: bigint;
-    variableBorrowIndex: bigint;
-    utilizationRate: number;
-    liquidityIndex: bigint;
-    liquidityRate: bigint;
-    totalLiquidity: bigint;
-    totalATokenSupply: bigint;
-    totalLiquidityAsCollateral: bigint;
-    availableLiquidity: bigint;
-    priceInUsdE8: bigint;
-    priceInUsd: number;
-    accruedToTreasury: bigint;
-    totalScaledDebt: bigint;
-    totalCurrentDebt: bigint;
-    lifetimeScaledDebt: bigint;
-    lifetimeCurrentDebt: bigint;
-    lifetimeLiquidity: bigint;
-    lifetimeRepayments: bigint;
-    lifetimeWithdrawals: bigint;
-    lifetimeBorrows: bigint;
-    lifetimeLiquidated: bigint;
-    lifetimeFlashLoans: bigint;
-    lifetimeFlashLoanPremium: bigint;
-    lifetimeFlashLoanLPPremium: bigint;
-    lifetimeFlashLoanProtocolPremium: bigint;
-    lifetimeReserveFactorAccrued: bigint;
-    lifetimePortalLPFee: bigint;
-    lifetimePortalProtocolFee: bigint;
-    lifetimeSuppliersInterestEarned: bigint;
-    lastUpdateTimestamp: number;
-  },
-  reserveId: string,
-  timestamp: number
-): Promise<void> {
-  const state = await context.LeaderboardState.get('current');
-  if (!state || state.currentEpochNumber === 0n || state.isActive) {
-    return;
-  }
-
-  const epoch = await context.LeaderboardEpoch.get(state.currentEpochNumber.toString());
-  if (!epoch || epoch.endTime === undefined) return;
-
-  const epochEndTime = epoch.endTime;
-  if (timestamp <= epochEndTime) return;
-  if (reserve.lastUpdateTimestamp > epochEndTime) return;
-
-  const snapshotId = `epochEnd:${state.currentEpochNumber.toString()}:${reserveId}`;
-  const existing = await context.ReserveParamsHistoryItem.get(snapshotId);
-  if (existing) return;
-
-  const liquidityIndexAtEnd = getReserveNormalizedIncome(reserve, epochEndTime);
-  const variableBorrowIndexAtEnd = getReserveNormalizedVariableDebt(reserve, epochEndTime);
-
-  // Snapshot reserve indices at epoch end for accurate gap settlements.
-  context.ReserveParamsHistoryItem.set({
-    id: snapshotId,
-    reserve_id: reserveId,
-    variableBorrowRate: reserve.variableBorrowRate,
-    variableBorrowIndex: variableBorrowIndexAtEnd,
-    utilizationRate: reserve.utilizationRate,
-    liquidityIndex: liquidityIndexAtEnd,
-    liquidityRate: reserve.liquidityRate,
-    totalLiquidity: reserve.totalLiquidity,
-    totalATokenSupply: reserve.totalATokenSupply,
-    totalLiquidityAsCollateral: reserve.totalLiquidityAsCollateral,
-    availableLiquidity: reserve.availableLiquidity,
-    priceInEth: reserve.priceInUsdE8,
-    priceInUsd: reserve.priceInUsd,
-    timestamp: epochEndTime,
-    accruedToTreasury: reserve.accruedToTreasury,
-    totalScaledDebt: reserve.totalScaledDebt,
-    totalCurrentDebt: reserve.totalCurrentDebt,
-    lifetimeScaledDebt: reserve.lifetimeScaledDebt,
-    lifetimeCurrentDebt: reserve.lifetimeCurrentDebt,
-    lifetimeLiquidity: reserve.lifetimeLiquidity,
-    lifetimeRepayments: reserve.lifetimeRepayments,
-    lifetimeWithdrawals: reserve.lifetimeWithdrawals,
-    lifetimeBorrows: reserve.lifetimeBorrows,
-    lifetimeLiquidated: reserve.lifetimeLiquidated,
-    lifetimeFlashLoans: reserve.lifetimeFlashLoans,
-    lifetimeFlashLoanPremium: reserve.lifetimeFlashLoanPremium,
-    lifetimeFlashLoanLPPremium: reserve.lifetimeFlashLoanLPPremium,
-    lifetimeFlashLoanProtocolPremium: reserve.lifetimeFlashLoanProtocolPremium,
-    lifetimeReserveFactorAccrued: reserve.lifetimeReserveFactorAccrued,
-    lifetimePortalLPFee: reserve.lifetimePortalLPFee,
-    lifetimePortalProtocolFee: reserve.lifetimePortalProtocolFee,
-    lifetimeSuppliersInterestEarned: reserve.lifetimeSuppliersInterestEarned,
-  });
-}
-
 async function takeCashHistory(
   context: handlerContext,
   txHash: string,
@@ -239,7 +149,7 @@ async function takeCashHistory(
 async function updateReserveCash(
   context: handlerContext,
   reserveId: string,
-  timestamp: number,
+  block: { number: number; timestamp: number },
   {
     supply = 0n,
     withdrawal = 0n,
@@ -270,7 +180,7 @@ async function updateReserveCash(
   };
   const updated = { ...reserve, ...cash };
   context.Reserve.set(updated);
-  await updateReserveUsdValues(context, reserveId, reserve.underlyingAsset, timestamp);
+  await updateReserveUsdValues(context, reserveId, reserve.underlyingAsset, block);
   // Keep the original token log ID and its snapshot of the token balances.
   if (historyId) {
     const history = await context.ReserveParamsHistoryItem.get(historyId);
@@ -278,7 +188,10 @@ async function updateReserveCash(
       context.ReserveParamsHistoryItem.set({
         ...history,
         ...cash,
-        utilizationRate: reserveUtilization(history.totalLiquidity, cash.availableLiquidity),
+        utilizationRate: computeUtilizationRate(
+          latestVariableDebt(history, reserve.pool_id, block.number),
+          cash.availableLiquidity
+        ),
       });
   }
   return updated;
@@ -305,7 +218,7 @@ indexer.onEvent({ contract: 'Pool', event: 'Supply' }, async ({ event, context }
     await updateReserveCash(
       context,
       reserveId,
-      Number(event.block.timestamp),
+      event.block,
       {
         supply: event.params.amount,
       },
@@ -407,7 +320,7 @@ indexer.onEvent({ contract: 'Pool', event: 'Withdraw' }, async ({ event, context
   const reserve = await updateReserveCash(
     context,
     reserveId,
-    timestamp,
+    event.block,
     { withdrawal: amount },
     debit && getHistoryEntityId(txHash, debit.logIndex)
   );
@@ -488,7 +401,7 @@ indexer.onEvent({ contract: 'Pool', event: 'Borrow' }, async ({ event, context }
     await updateReserveCash(
       context,
       reserveId,
-      Number(event.block.timestamp),
+      event.block,
       {
         borrow: event.params.amount,
       },
@@ -619,7 +532,7 @@ indexer.onEvent({ contract: 'Pool', event: 'Repay' }, async ({ event, context })
     : await updateReserveCash(
         context,
         reserveId,
-        timestamp,
+        event.block,
         { repayment: event.params.amount },
         historyId
       );
@@ -799,11 +712,10 @@ indexer.onEvent({ contract: 'Pool', event: 'LiquidationCall' }, async ({ event, 
       ? undefined
       : await takeATokenDebit(context, txHash, userId, collateralReserveId);
 
-    const timestamp = Number(event.block.timestamp);
     await updateReserveCash(
       context,
       debtReserveId,
-      timestamp,
+      event.block,
       {
         repayment: event.params.debtToCover,
       },
@@ -812,7 +724,7 @@ indexer.onEvent({ contract: 'Pool', event: 'LiquidationCall' }, async ({ event, 
     await updateReserveCash(
       context,
       collateralReserveId,
-      timestamp,
+      event.block,
       {
         liquidated: event.params.liquidatedCollateralAmount,
         collateralPayout: event.params.receiveAToken ? 0n : event.params.liquidatedCollateralAmount,
@@ -947,12 +859,9 @@ indexer.onEvent({ contract: 'Pool', event: 'ReserveDataUpdated' }, async ({ even
 
   const reserve = await context.Reserve.get(reserveId);
   if (reserve) {
-    await maybeStoreEpochEndReserveSnapshot(
-      context,
-      reserve,
-      reserveId,
-      Number(event.block.timestamp)
-    );
+    await maybeStoreEpochEndReserveSnapshot(context, reserve, Number(event.block.timestamp), {
+      updatesIndices: true,
+    });
 
     // Calculate interest growth between updates
     const prevTimestamp = BigInt(reserve.lastUpdateTimestamp);
@@ -996,7 +905,7 @@ indexer.onEvent({ contract: 'Pool', event: 'ReserveDataUpdated' }, async ({ even
     });
 
     // Update USD aggregates with new accrued interest
-    await updateReserveUsdValues(context, reserveId, reserveAddress, Number(event.block.timestamp));
+    await updateReserveUsdValues(context, reserveId, reserveAddress, event.block);
   }
 });
 
@@ -1036,7 +945,7 @@ indexer.onEvent({ contract: 'Pool', event: 'MintedToTreasury' }, async ({ event,
     // feed is this aggregator - never saw a single unit of treasury revenue.
     // updateReserveUsdValues reads that same watermark, books the delta to both
     // rows and advances it, so the amount is still counted exactly once.
-    await updateReserveUsdValues(context, reserveId, reserveAddress, Number(event.block.timestamp));
+    await updateReserveUsdValues(context, reserveId, reserveAddress, event.block);
   }
 });
 

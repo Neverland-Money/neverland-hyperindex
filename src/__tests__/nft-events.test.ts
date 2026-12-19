@@ -469,6 +469,15 @@ test('partnership end timestamps set and clear as expected', async () => {
   assert.equal(updatedRecord?.endTimestamp, undefined);
 });
 
+test('partnership fixtures use the defaults of the configured event name', () => {
+  const { PartnershipAdded, PartnershipAddedLegacy } = TestHelpers.NFTPartnershipRegistry;
+  const current = PartnershipAdded.createMockEvent();
+  const legacy = PartnershipAddedLegacy.createMockEvent();
+  assert.equal(current.params.staticBoostBps, 0n);
+  assert.equal(legacy.params.currentFirstBonus, 0n);
+  assert.equal('staticBoostBps' in legacy.params, false);
+});
+
 test('partnership-added events apply explicit boosts and updates preserve them', async () => {
   const TestHelpers = loadTestHelpers();
   let mockDb = TestHelpers.MockDb.createMockDb();

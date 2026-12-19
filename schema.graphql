@@ -318,6 +318,7 @@ type ReserveParamsHistoryItem {
   reserve_id: String! @index
   variableBorrowRate: BigInt!
   variableBorrowIndex: BigInt!
+  # Debt at the latest borrow index / (availableLiquidity + that debt), zero when empty.
   utilizationRate: Float!
   liquidityIndex: BigInt!
   liquidityRate: BigInt!
@@ -382,6 +383,7 @@ type Reserve {
   baseLTVasCollateral: BigInt!
   reserveLiquidationThreshold: BigInt!
   reserveLiquidationBonus: BigInt!
+  # Debt at the latest borrow index / (availableLiquidity + that debt), zero when empty.
   utilizationRate: Float!
   totalLiquidity: BigInt!
   totalATokenSupply: BigInt!
@@ -713,15 +715,7 @@ type ProtocolStats {
   combinedSuppliesE8: BigInt!
   combinedBorrowsE8: BigInt!
   combinedAvailableE8: BigInt!
-  # Borrows / supplies for this scope, 0 when nothing is supplied. Stored rather
-  # than left to consumers so every caller reads the same number: computing it
-  # from the USD floats gives a slightly different answer than the E8 integers,
-  # and the two drift further apart the larger the market gets.
-  #
-  # NOT comparable to Reserve.utilizationRate, which divides
-  # (totalLiquidity - availableLiquidity) by totalLiquidity. This one is debt
-  # over aToken supply. The two bases diverge in practice — a flash loan credits
-  # availableLiquidity and totalATokenSupply but not totalLiquidity.
+  # Borrow utilization uses booked USD E8 totals, borrowsE8 / (availableE8 + borrowsE8).
   utilizationRate: Float!
   totalRevenueUsd: Float!
   supplyRevenueUsd: Float!
@@ -753,10 +747,7 @@ type PoolStats {
   borrowsE8: BigInt!
   availableE8: BigInt!
   tvlE8: BigInt!
-  # Borrows / supplies for this market, 0 when nothing is supplied. Stored for
-  # the same reason as ProtocolStats.utilizationRate, and derived identically,
-  # so a market's rate and the protocol's are directly comparable. Neither is
-  # comparable to Reserve.utilizationRate — see ProtocolStats.utilizationRate.
+  # Same debt / (cash + debt) ratio as ProtocolStats, using this market's USD E8 totals.
   utilizationRate: Float!
   # Cumulative since genesis, same semantics as the ProtocolStats trio: the same
   # per-reserve interest/fee deltas that roll into ProtocolStats, bucketed to

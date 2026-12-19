@@ -227,7 +227,9 @@ When modifying `schema.graphql`:
 
 ### Self-Hosting
 
-The project includes production-ready Docker Compose configurations for self-hosted deployments.
+For an existing V2 deployment, follow the [V3 migration runbook](DEPLOYMENT.md#migrate-from-v2-to-v3)
+before pulling this release. Replay into a separate checkout with an empty database
+and isolated Hasura metadata. Keep V2 serving until validation and cutover.
 
 #### Architecture
 
@@ -238,7 +240,10 @@ The self-hosted stack includes:
 - **Envio Indexer**: Event processing and data aggregation
 - **Cloudflare Tunnel** (optional): Secure external access without exposing ports
 
-#### Quick Start
+#### Quick Start for a New Installation
+
+Use these commands only for an empty stack. Running them on the active V2
+checkout would reuse its database and Hasura metadata.
 
 1. **Create environment file** (`.env`):
 
@@ -352,12 +357,16 @@ cat backup.sql | docker exec -i neverland-postgres psql -U postgres envio
 
 #### Updating the Indexer
 
+Use this path only for compatible V3 updates that require no replay, with
+Postgres and Hasura already running. For V2, follow the
+[isolated migration](DEPLOYMENT.md#migrate-from-v2-to-v3).
+
 ```bash
 # Pull latest code
 git pull origin main
 
-# Rebuild and restart (preserves data)
-docker compose -f docker-compose.prod.yml up -d --build
+# Reload the bind-mounted source and preserve the database
+docker compose -f docker-compose.prod.yml up -d --no-deps --force-recreate indexer
 
 # View startup logs
 docker compose -f docker-compose.prod.yml logs -f indexer
@@ -420,10 +429,12 @@ Two things to know before querying them:
   (24h, 7d, MTD) is the difference between two `PoolStatsSnapshot` rows, not a
   sum of rows. The per-pool rows sum back to the `ProtocolStats` total only on an
   index built from genesis — see the reindex note below.
-- `utilizationRate` on `PoolStats` / `ProtocolStats` is debt over aToken supply.
-  It is **not** comparable to `Reserve.utilizationRate`, which divides
-  `totalLiquidity - availableLiquidity` by `totalLiquidity`. Do not mix them in
-  one chart or reconcile one against the other.
+- `utilizationRate` is debt divided by available cash plus debt, or zero for an
+  empty market. A reserve values its scaled debt at the latest borrow index
+  from either a debt token event or `ReserveDataUpdated`. Its cash balance is
+  `availableLiquidity`. Pools and the protocol use the booked USD totals
+  `borrowsE8` and `availableE8`. These can lag a reserve index update until the
+  next debt event. The same rules apply to history. Reindex to refresh past rates.
 
 As with the entities below, historical rows only exist after a reindex from the
 release that introduced them.
@@ -435,7 +446,7 @@ release that introduced them.
 Supply/RedeemUnderlying/Borrow/Repay/LiquidationCall and ReserveDataUpdated
 handlers — the migrated `neverland-app` Pro feed and APR charts query them
 directly. Historical rows only exist after a reindex from the release that
-introduced them (staging-first via `prod:upgrade` / `zero-downtime-update.sh`).
+introduced them. For the V3 cutover, use the [isolated migration](DEPLOYMENT.md#migrate-from-v2-to-v3).
 
 ## Querying the Indexer
 

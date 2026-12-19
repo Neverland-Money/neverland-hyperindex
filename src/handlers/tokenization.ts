@@ -198,7 +198,7 @@ indexer.onEvent({ contract: 'AToken', event: 'Mint' }, async ({ event, context }
       });
     }
 
-    await updateReserveUsdValues(context, reserveId, underlyingAsset, timestamp);
+    await updateReserveUsdValues(context, reserveId, underlyingAsset, event.block);
     await recordReserveParamsHistory(
       context,
       reserveId,
@@ -325,12 +325,7 @@ async function handleATokenDebit(
     });
 
     // Update USD aggregates
-    await updateReserveUsdValues(
-      context,
-      reserveId,
-      underlyingAsset,
-      Number(event.block.timestamp)
-    );
+    await updateReserveUsdValues(context, reserveId, underlyingAsset, event.block);
 
     await recordReserveParamsHistory(
       context,
@@ -462,6 +457,7 @@ indexer.onEvent({ contract: 'AToken', event: 'BalanceTransfer' }, async ({ event
 
   // BalanceTransfer already reports shares. Round each holder's final balance
   // once so sending the last share also clears the current balance and history.
+  let collateralDelta = 0n;
   function recordTransfer(
     position: UserReserve,
     scaledATokenBalance: bigint,
@@ -483,20 +479,22 @@ indexer.onEvent({ contract: 'AToken', event: 'BalanceTransfer' }, async ({ event
       currentATokenBalance,
       index,
     });
-    return currentATokenBalance - tokenBalance(position.scaledATokenBalance, index, rounding);
+    // At the same index, rounding each holder separately can leave a nonzero sum.
+    if (position.usageAsCollateralEnabledOnUser) {
+      collateralDelta +=
+        currentATokenBalance - tokenBalance(position.scaledATokenBalance, index, rounding);
+    }
   }
 
-  let recipientDelta = 0n;
-  let senderDelta = 0n;
   if (toUserReserve) {
-    recipientDelta = recordTransfer(
+    recordTransfer(
       toUserReserve,
       toUserReserve.scaledATokenBalance + scaledAmount,
       toUserReserve.scaledTreasuryFees
     );
   }
   if (fromUserReserve) {
-    senderDelta = recordTransfer(
+    recordTransfer(
       fromUserReserve,
       subtractBalance(fromUserReserve.scaledATokenBalance, scaledAmount),
       subtractBalance(fromUserReserve.scaledTreasuryFees, scaledAmount)
@@ -513,19 +511,28 @@ indexer.onEvent({ contract: 'AToken', event: 'BalanceTransfer' }, async ({ event
     await awardDailySupplyPoints(context, toAddress, timestamp, blockNumber);
   }
 
+  if (collateralDelta === 0n) return;
   const reserve = await context.Reserve.get(reserveId);
   if (reserve && fromUserReserve && toUserReserve) {
-    // Rounding applies to each holder's balance at the transfer index.
-    const fromCollateral = fromUserReserve.usageAsCollateralEnabledOnUser;
-    if (fromCollateral === toUserReserve.usageAsCollateralEnabledOnUser) return;
+    const collateral = reserve.totalLiquidityAsCollateral + collateralDelta;
     context.Reserve.set({
       ...reserve,
-      totalLiquidityAsCollateral: fromCollateral
-        ? subtractBalance(reserve.totalLiquidityAsCollateral, -senderDelta)
-        : reserve.totalLiquidityAsCollateral + recipientDelta,
+      totalLiquidityAsCollateral: collateral > 0n ? collateral : 0n,
     });
 
-    await updateReserveUsdValues(context, reserveId, subToken.underlyingAssetAddress, timestamp);
+    // Keep the existing valuation trigger. A rounding residue alone must not
+    // add a pool USD snapshot. Price-only refreshes are tracked in #26.
+    if (
+      fromUserReserve.usageAsCollateralEnabledOnUser !==
+      toUserReserve.usageAsCollateralEnabledOnUser
+    ) {
+      await updateReserveUsdValues(
+        context,
+        reserveId,
+        subToken.underlyingAssetAddress,
+        event.block
+      );
+    }
 
     await recordReserveParamsHistory(
       context,
@@ -770,12 +777,7 @@ indexer.onEvent({ contract: 'VariableDebtToken', event: 'Mint' }, async ({ event
     });
 
     // Update USD aggregates
-    await updateReserveUsdValues(
-      context,
-      reserveId,
-      underlyingAsset,
-      Number(event.block.timestamp)
-    );
+    await updateReserveUsdValues(context, reserveId, underlyingAsset, event.block);
 
     await recordReserveParamsHistory(
       context,
@@ -894,12 +896,7 @@ async function handleRepayment(
     });
 
     // Update USD aggregates
-    await updateReserveUsdValues(
-      context,
-      reserveId,
-      underlyingAsset,
-      Number(event.block.timestamp)
-    );
+    await updateReserveUsdValues(context, reserveId, underlyingAsset, event.block);
 
     await recordReserveParamsHistory(
       context,
@@ -1106,6 +1103,12 @@ async function updateDailyBorrowHighwater(
   });
 }
 
+// PriceEmitter reads the base unit separately from the price. Even a successful
+// price read can have no unit to normalize it with.
+function isUsablePriceObservation(baseUnit: bigint): boolean {
+  return baseUnit > 0n;
+}
+
 async function recordPriceObserved(
   context: handlerContext,
   asset: string,
@@ -1117,6 +1120,8 @@ async function recordPriceObserved(
   blockNumber: number,
   logIndex: number
 ): Promise<void> {
+  if (!isUsablePriceObservation(baseUnit)) return;
+
   const assetAddress = normalizeAddress(asset);
   const oracleAddress = normalizeAddress(oracle);
   const scale = 100000000n;

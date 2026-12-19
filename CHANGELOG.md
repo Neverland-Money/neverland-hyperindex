@@ -20,8 +20,12 @@ Reserve cash and lifetime cash totals now follow Pool events. A repayment with
 aTokens moves no cash. Liquidations add debt covered and deduct collateral only
 when paid in underlying. Token logs still determine positions, token supply,
 `totalLiquidity` and `totalSupplies`. Reserve history keeps the token log IDs.
-When only one party to a transfer uses collateral, the reserve tracks that
-holder's rounded balance change at the transfer index.
+The reserve sums the rounded balance changes of all transfer participants
+who use the asset as collateral. Even when both do, the changes can differ
+by one raw unit. A nonzero change creates a reserve history entry.
+
+Reserve, pool and protocol utilization now divide debt by cash plus debt.
+This keeps rates between zero and one when cash exceeds rounded token supply.
 
 **Data impact.** Reindex from the configured start blocks with historical prefill
 enabled. `PendingReserveCash` pairs token and Pool events in a transaction.

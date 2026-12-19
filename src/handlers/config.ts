@@ -3,7 +3,11 @@
  * PoolAddressesProviderRegistry, PoolAddressesProvider, PoolConfigurator, UserVaultFactory
  */
 
-import { recordProtocolTransaction, getOrCreateUser } from './shared';
+import {
+  recordProtocolTransaction,
+  getOrCreateUser,
+  maybeStoreEpochEndReserveSnapshot,
+} from './shared';
 import { adjustPoolReserveCount } from '../helpers/protocolAggregation';
 import { getHistoryEntityId } from '../helpers/entityHelpers';
 import {
@@ -15,25 +19,20 @@ import {
   normalizeAddress,
 } from '../helpers/constants';
 
-import type { EvmOnEventContext as handlerContext } from 'envio';
+import type { EvmOnEventContext as handlerContext, Reserve } from 'envio';
 import { indexer } from './registry';
-function recordReserveConfigurationHistory(
+
+async function setReserveConfiguration(
   context: handlerContext,
-  reserve: {
-    id: string;
-    usageAsCollateralEnabled: boolean;
-    borrowingEnabled: boolean;
-    isActive: boolean;
-    isFrozen: boolean;
-    reserveInterestRateStrategy: string;
-    baseLTVasCollateral: bigint;
-    reserveLiquidationThreshold: bigint;
-    reserveLiquidationBonus: bigint;
-  },
-  timestamp: number,
+  reserve: Reserve,
   txHash: string,
-  logIndex: number
-): void {
+  logIndex: number,
+  previous: Reserve | undefined
+): Promise<void> {
+  const timestamp = reserve.lastUpdateTimestamp;
+  // A dropped listing still has valid historical indices. An aToken stub has none.
+  if (previous?.isListed) await maybeStoreEpochEndReserveSnapshot(context, previous, timestamp);
+  context.Reserve.set(reserve);
   context.ReserveConfigurationHistoryItem.set({
     id: getHistoryEntityId(txHash, logIndex),
     reserve_id: reserve.id,
@@ -658,14 +657,12 @@ indexer.onEvent(
       await adjustPoolReserveCount(context, actualPoolId, 1, timestamp);
     }
 
-    context.Reserve.set(reserveEntity);
-
-    recordReserveConfigurationHistory(
+    await setReserveConfiguration(
       context,
       reserveEntity,
-      timestamp,
       event.transaction.hash,
-      Number(event.logIndex)
+      Number(event.logIndex),
+      previous
     );
 
     context.SubToken.set({
@@ -704,13 +701,12 @@ indexer.onEvent(
         borrowingEnabled: event.params.enabled,
         lastUpdateTimestamp: Number(event.block.timestamp),
       };
-      context.Reserve.set(updated);
-      recordReserveConfigurationHistory(
+      await setReserveConfiguration(
         context,
         updated,
-        Number(event.block.timestamp),
         event.transaction.hash,
-        Number(event.logIndex)
+        Number(event.logIndex),
+        reserve
       );
     }
   }
@@ -738,13 +734,12 @@ indexer.onEvent(
         usageAsCollateralEnabled: event.params.ltv > 0n,
         lastUpdateTimestamp: Number(event.block.timestamp),
       };
-      context.Reserve.set(updated);
-      recordReserveConfigurationHistory(
+      await setReserveConfiguration(
         context,
         updated,
-        Number(event.block.timestamp),
         event.transaction.hash,
-        Number(event.logIndex)
+        Number(event.logIndex),
+        reserve
       );
     }
   }
@@ -779,13 +774,12 @@ indexer.onEvent(
         await adjustPoolReserveCount(context, poolId, countDelta, Number(event.block.timestamp));
       }
 
-      context.Reserve.set(updated);
-      recordReserveConfigurationHistory(
+      await setReserveConfiguration(
         context,
         updated,
-        Number(event.block.timestamp),
         event.transaction.hash,
-        Number(event.logIndex)
+        Number(event.logIndex),
+        reserve
       );
     }
   }
@@ -810,13 +804,12 @@ indexer.onEvent(
         isFrozen: event.params.frozen,
         lastUpdateTimestamp: Number(event.block.timestamp),
       };
-      context.Reserve.set(updated);
-      recordReserveConfigurationHistory(
+      await setReserveConfiguration(
         context,
         updated,
-        Number(event.block.timestamp),
         event.transaction.hash,
-        Number(event.logIndex)
+        Number(event.logIndex),
+        reserve
       );
     }
   }
@@ -892,13 +885,12 @@ indexer.onEvent(
         reserveFactor: event.params.newReserveFactor,
         lastUpdateTimestamp: Number(event.block.timestamp),
       };
-      context.Reserve.set(updated);
-      recordReserveConfigurationHistory(
+      await setReserveConfiguration(
         context,
         updated,
-        Number(event.block.timestamp),
         event.transaction.hash,
-        Number(event.logIndex)
+        Number(event.logIndex),
+        reserve
       );
     }
   }
@@ -1071,13 +1063,12 @@ indexer.onEvent(
         siloedBorrowing: event.params.newState,
         lastUpdateTimestamp: Number(event.block.timestamp),
       };
-      context.Reserve.set(updated);
-      recordReserveConfigurationHistory(
+      await setReserveConfiguration(
         context,
         updated,
-        Number(event.block.timestamp),
         event.transaction.hash,
-        Number(event.logIndex)
+        Number(event.logIndex),
+        reserve
       );
     }
   }
@@ -1168,13 +1159,12 @@ indexer.onEvent(
         reserveInterestRateStrategy: normalizeAddress(event.params.newStrategy),
         lastUpdateTimestamp: Number(event.block.timestamp),
       };
-      context.Reserve.set(updated);
-      recordReserveConfigurationHistory(
+      await setReserveConfiguration(
         context,
         updated,
-        Number(event.block.timestamp),
         event.transaction.hash,
-        Number(event.logIndex)
+        Number(event.logIndex),
+        reserve
       );
     }
   }

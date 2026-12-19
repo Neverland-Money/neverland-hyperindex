@@ -62,6 +62,7 @@ import type {
   LeaderboardEpoch,
   LeaderboardState,
   PriceOracleAsset,
+  Reserve,
   EvmOnEventContext as handlerContext,
 } from 'envio';
 
@@ -2557,6 +2558,73 @@ export function getReserveNormalizedVariableDebt(
 
   const cumulated = calculateCompoundedInterest(reserve.variableBorrowRate, lastUpdate, now);
   return rayMul(cumulated, reserve.variableBorrowIndex);
+}
+
+// Preserve the last index available at epoch end before either a Pool update
+// or a configurator event advances the reserve's timestamp past it.
+export async function maybeStoreEpochEndReserveSnapshot(
+  context: handlerContext,
+  reserve: Reserve,
+  timestamp: number,
+  { updatesIndices = false }: { updatesIndices?: boolean } = {}
+): Promise<void> {
+  const reserveId = reserve.id;
+  const state = await context.LeaderboardState.get('current');
+  if (!state || state.currentEpochNumber === 0n || state.isActive) {
+    return;
+  }
+
+  const epoch = await context.LeaderboardEpoch.get(state.currentEpochNumber.toString());
+  if (!epoch || epoch.endTime === undefined) return;
+
+  const epochEndTime = epoch.endTime;
+  // A rate update in the closing second supplies that second's indices. A
+  // configuration change supplies none, and re-listing even resets them to zero.
+  if (timestamp < epochEndTime || (timestamp === epochEndTime && updatesIndices)) return;
+  if (reserve.lastUpdateTimestamp > epochEndTime) return;
+
+  const snapshotId = `epochEnd:${state.currentEpochNumber.toString()}:${reserveId}`;
+  const existing = await context.ReserveParamsHistoryItem.get(snapshotId);
+  if (existing) return;
+
+  const liquidityIndexAtEnd = getReserveNormalizedIncome(reserve, epochEndTime);
+  const variableBorrowIndexAtEnd = getReserveNormalizedVariableDebt(reserve, epochEndTime);
+
+  // Snapshot reserve indices at epoch end for accurate gap settlements.
+  context.ReserveParamsHistoryItem.set({
+    id: snapshotId,
+    reserve_id: reserveId,
+    variableBorrowRate: reserve.variableBorrowRate,
+    variableBorrowIndex: variableBorrowIndexAtEnd,
+    utilizationRate: reserve.utilizationRate,
+    liquidityIndex: liquidityIndexAtEnd,
+    liquidityRate: reserve.liquidityRate,
+    totalLiquidity: reserve.totalLiquidity,
+    totalATokenSupply: reserve.totalATokenSupply,
+    totalLiquidityAsCollateral: reserve.totalLiquidityAsCollateral,
+    availableLiquidity: reserve.availableLiquidity,
+    priceInEth: reserve.priceInUsdE8,
+    priceInUsd: reserve.priceInUsd,
+    timestamp: epochEndTime,
+    accruedToTreasury: reserve.accruedToTreasury,
+    totalScaledDebt: reserve.totalScaledDebt,
+    totalCurrentDebt: reserve.totalCurrentDebt,
+    lifetimeScaledDebt: reserve.lifetimeScaledDebt,
+    lifetimeCurrentDebt: reserve.lifetimeCurrentDebt,
+    lifetimeLiquidity: reserve.lifetimeLiquidity,
+    lifetimeRepayments: reserve.lifetimeRepayments,
+    lifetimeWithdrawals: reserve.lifetimeWithdrawals,
+    lifetimeBorrows: reserve.lifetimeBorrows,
+    lifetimeLiquidated: reserve.lifetimeLiquidated,
+    lifetimeFlashLoans: reserve.lifetimeFlashLoans,
+    lifetimeFlashLoanPremium: reserve.lifetimeFlashLoanPremium,
+    lifetimeFlashLoanLPPremium: reserve.lifetimeFlashLoanLPPremium,
+    lifetimeFlashLoanProtocolPremium: reserve.lifetimeFlashLoanProtocolPremium,
+    lifetimeReserveFactorAccrued: reserve.lifetimeReserveFactorAccrued,
+    lifetimePortalLPFee: reserve.lifetimePortalLPFee,
+    lifetimePortalProtocolFee: reserve.lifetimePortalProtocolFee,
+    lifetimeSuppliersInterestEarned: reserve.lifetimeSuppliersInterestEarned,
+  });
 }
 
 type IndexOverride = {

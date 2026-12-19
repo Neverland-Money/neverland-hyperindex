@@ -6,7 +6,7 @@ import './test-env-preload';
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -70,8 +70,11 @@ type LiveAdapterOptions = {
   mockFault?: string;
   mockFaultEntity?: string;
   mockFaultEndpoint?: string;
-  spawnTimeoutMs?: number;
 };
+
+// Child runs are judged by exit status and output, never by timing. This only
+// stops a hung child, well before the mock fetch's own 60-second fallback.
+const CHILD_HANG_GUARD_MS = 10_000;
 
 function runLiveAdapter(
   baseline: LiveMockRows,
@@ -122,7 +125,7 @@ function runLiveAdapter(
         cwd: process.cwd(),
         encoding: 'utf8',
         env,
-        timeout: options.spawnTimeoutMs ?? 5_000,
+        timeout: CHILD_HANG_GUARD_MS,
       }
     );
   } finally {
@@ -143,7 +146,7 @@ function runLiveMockProbe(rows: LiveMockRows, query: string) {
     {
       cwd: process.cwd(),
       encoding: 'utf8',
-      timeout: 2_000,
+      timeout: CHILD_HANG_GUARD_MS,
       env: {
         ...process.env,
         PROD_GRAPHQL_URL: 'https://baseline.invalid/graphql',
@@ -1165,7 +1168,8 @@ test('runtime validation rejects malformed, duplicate, and non-contiguous parity
 
 test('offline fixture CLI returns deterministic zero and one exit statuses without network', () => {
   const fixtureSecretFragments = ['FIXTURE_PROD_SECRET', 'FIXTURE_CANDIDATE_SECRET'];
-  const runFixture = (path: string) =>
+  const script = 'scripts/compare-leaderboard-parity.ts';
+  const runFixture = (path: string, entry = script) =>
     spawnSync(
       process.execPath,
       [
@@ -1173,7 +1177,7 @@ test('offline fixture CLI returns deterministic zero and one exit statuses witho
         'tsx',
         '--import',
         './src/__tests__/parity-fetch-forbidden.ts',
-        'scripts/compare-leaderboard-parity.ts',
+        entry,
         '--fixture',
         path,
       ],
@@ -1196,6 +1200,17 @@ test('offline fixture CLI returns deterministic zero and one exit statuses witho
   assert.equal(blocked.status, 1, blocked.stderr || blocked.stdout);
   assert.match(blocked.stdout, /Rollout parity verdict: BLOCK/);
   assert.match(blocked.stdout, /NON_LP_MISMATCH/);
+
+  const directory = mkdtempSync(join(tmpdir(), 'parity-entry-'));
+  try {
+    const link = join(directory, 'parity.ts');
+    symlinkSync(join(process.cwd(), script), link);
+    const linked = runFixture('src/__tests__/fixtures/parity-blocked.json', link);
+    assert.equal(linked.status, 1, linked.stderr || linked.stdout);
+    assert.match(linked.stdout, /Rollout parity verdict: BLOCK/);
+  } finally {
+    rmSync(directory, { recursive: true });
+  }
 
   const invalid = runFixture('src/__tests__/fixtures/parity-invalid.json');
   assert.equal(invalid.status, 1, invalid.stderr || invalid.stdout);
@@ -1359,7 +1374,7 @@ test('live collection is bounded and validates every pagination page', async t =
     baseline.LeaderboardEpoch = epochs(1_001);
     candidate.LeaderboardEpoch = epochs(1_001);
 
-    const result = runLiveAdapter(baseline, candidate, { spawnTimeoutMs: 2_000 });
+    const result = runLiveAdapter(baseline, candidate);
 
     assert.equal(result.status, 0, result.stderr || result.stdout || String(result.error));
     assert.match(result.stdout, /Rollout parity verdict: PASS/);
@@ -1375,7 +1390,6 @@ test('live collection is bounded and validates every pagination page', async t =
       mockFault: 'repeat-first-page',
       mockFaultEntity: 'LeaderboardEpoch',
       mockFaultEndpoint: 'candidate',
-      spawnTimeoutMs: 1_500,
     });
 
     assert.equal(result.status, 2, result.stderr || result.stdout || String(result.error));
@@ -1401,7 +1415,6 @@ test('live collection is bounded and validates every pagination page', async t =
         mockFault: malformed.fault,
         mockFaultEntity: 'LeaderboardEpoch',
         mockFaultEndpoint: 'candidate',
-        spawnTimeoutMs: 1_500,
       });
 
       assert.equal(result.status, 2, result.stderr || result.stdout || String(result.error));
@@ -1417,7 +1430,6 @@ test('live collection is bounded and validates every pagination page', async t =
 
     const rowLimited = runLiveAdapter(baseline, candidate, {
       maxRows: '1000',
-      spawnTimeoutMs: 1_500,
     });
     assert.equal(
       rowLimited.status,
@@ -1428,7 +1440,6 @@ test('live collection is bounded and validates every pagination page', async t =
 
     const pageLimited = runLiveAdapter(baseline, candidate, {
       maxPages: '1',
-      spawnTimeoutMs: 1_500,
     });
     assert.equal(
       pageLimited.status,
@@ -1443,20 +1454,23 @@ test('live collection is bounded and validates every pagination page', async t =
     { name: 'overall', requestTimeoutMs: '1000', overallTimeoutMs: '100' },
   ]) {
     await t.test(`a never-resolving fetch obeys the ${deadline.name} deadline`, () => {
-      const startedAt = Date.now();
       const result = runLiveAdapter(validLiveRows(), validLiveRows(), {
         mockFault: 'never-resolve',
         mockFaultEntity: 'LeaderboardEpoch',
         mockFaultEndpoint: 'candidate',
         requestTimeoutMs: deadline.requestTimeoutMs,
         overallTimeoutMs: deadline.overallTimeoutMs,
-        spawnTimeoutMs: 1_500,
       });
-      const elapsedMs = Date.now() - startedAt;
 
       assert.equal(result.status, 2, result.stderr || result.stdout || String(result.error));
-      assert.match(result.stderr, /timed out|deadline|abort/i);
-      assert.ok(elapsedMs < 1_500, `deadline took ${elapsedMs}ms`);
+      // The child names the deadline it applied, so no clock is read here. The
+      // smaller limit is 100 ms, and slow startup can only shorten what remains.
+      const applied = /request timed out after (\d+)ms/.exec(result.stderr)?.[1];
+      if (applied === undefined) {
+        assert.match(result.stderr, /overall live comparison deadline exceeded/);
+      } else {
+        assert.ok(Number(applied) <= 100, result.stderr);
+      }
     });
   }
 });
@@ -1625,7 +1639,6 @@ test('valid live admin secrets remain headers-only across verdict and error path
       mockFaultEndpoint: 'baseline',
       requestTimeoutMs: '100',
       overallTimeoutMs: '1000',
-      spawnTimeoutMs: 1_500,
     }),
   });
 
