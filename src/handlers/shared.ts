@@ -63,29 +63,21 @@ import type {
   LeaderboardState,
   PriceOracleAsset,
   UserReserve,
-  handlerContext,
-} from '../../generated';
+  EvmOnEventContext as handlerContext,
+} from 'envio';
+
+// ESM resolves the shared and LP bindings before any event handler runs.
+// Keep calls inside handlers so neither module reads the other during initialization.
+import {
+  applyStaticLPPoolCutover,
+  preloadStaticLPPoolFreezeProjection,
+  settleUserLPPositions,
+} from './lp';
+import { freezeLPGrowthForEpoch } from './lpGrowth';
 
 const HOURS_PER_DAY_BI = BigInt(SECONDS_PER_DAY / 3600);
 const E8_DIVISOR = 1e8;
 const VP_DECIMALS = 1e18;
-
-let lpModulePromise: Promise<typeof import('./lp')> | undefined;
-let lpGrowthModulePromise: Promise<typeof import('./lpGrowth')> | undefined;
-
-// The lp and lpGrowth modules import from this one, so they are required lazily, inside the
-// call, to break the cycle. An explicit `require` is exactly what `module: commonjs` used to
-// emit for a dynamic `import()` here; under `module: node16` an `import()` in a CommonJS file
-// is preserved as a real ESM import, which ts-node's CommonJS hook never sees.
-function loadLPModule(): Promise<typeof import('./lp')> {
-  lpModulePromise ??= Promise.resolve(require('./lp') as typeof import('./lp'));
-  return lpModulePromise;
-}
-
-function loadLPGrowthModule(): Promise<typeof import('./lpGrowth')> {
-  lpGrowthModulePromise ??= Promise.resolve(require('./lpGrowth') as typeof import('./lpGrowth'));
-  return lpGrowthModulePromise;
-}
 
 // ============================================
 // Block-scoped read cache for global singletons
@@ -659,7 +651,6 @@ export async function recordProtocolTransaction(
     ensureBlockCache(context, blockNumber);
     await prefillHistoricEpochsIfNeeded(context, timestamp);
     await bootstrapLeaderboardIfNeeded(context, timestamp);
-    const { applyStaticLPPoolCutover } = await loadLPModule();
     await applyStaticLPPoolCutover(context, timestamp, blockNumber);
   }
 
@@ -669,7 +660,6 @@ export async function recordProtocolTransaction(
     blockNumber
   );
   if (isPreload(context) && transitionProjection.closedEpochNumbers.length > 0) {
-    const { preloadStaticLPPoolFreezeProjection } = await loadLPModule();
     await preloadStaticLPPoolFreezeProjection(context, transitionProjection.closedEpochNumbers);
   }
   let ps = await getOrCreateProtocolStats(context, timestamp);
@@ -775,7 +765,6 @@ async function freezeLPForEpochEnd(
   // keeper-settled in that Tide.
   await settleAllLPHolders(context, endTime);
 
-  const { freezeLPGrowthForEpoch } = await loadLPGrowthModule();
   await freezeLPGrowthForEpoch(context, epochNumber, endTime);
 }
 
@@ -817,7 +806,6 @@ export async function settleAllLPHolders(
   }
   if (holders.size === 0) return;
 
-  const { settleUserLPPositions } = await loadLPModule();
   for (const holder of [...holders].sort()) {
     await settleUserLPPositions(context, holder, timestamp);
   }
@@ -3131,7 +3119,6 @@ export async function settlePointsForUser(
       : timestamp;
 
   if (!options?.skipLPSync) {
-    const { settleUserLPPositions } = await loadLPModule();
     await settleUserLPPositions(context, normalizedUserId, timestamp, blockNumber);
   }
   const vpState = await refreshUserVotingPowerState(context, normalizedUserId, timestamp);

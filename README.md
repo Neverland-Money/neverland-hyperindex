@@ -24,8 +24,8 @@ Built with [Envio HyperIndex](https://www.envio.dev/), this indexer leverages:
 
 ## Requirements
 
-- Node.js 22 or newer
-- pnpm 10 or newer
+- Node.js 22.18.0 (see `.nvmrc`)
+- pnpm 10.29.3 (see `packageManager` in `package.json`)
 - Docker Desktop (for local development only)
 
 ## Quickstart
@@ -36,7 +36,7 @@ Built with [Envio HyperIndex](https://www.envio.dev/), this indexer leverages:
 # Install dependencies
 pnpm install
 
-# Start local dependencies (Postgres)
+# Start local dependencies (Postgres and Hasura)
 pnpm run local:docker:up
 
 # Generate types and bindings
@@ -89,12 +89,12 @@ Set `ENVIO_LEADERBOARD_LIVE_EPOCH` to the current live Tide for the same replay.
 ### Development Commands
 
 - `pnpm run codegen`: Generate Envio bindings and types from schema and config
-- `pnpm run dev`: Run the local indexer with hot reload
+- `pnpm run dev`: Run the local indexer with hot reload and keep its existing database
 - `pnpm run dev:restart`: Clear local state and reindex from scratch
 - `pnpm run start`: Start the indexer in production mode
-- `pnpm run stop`: Stop the running indexer
-- `pnpm run local:docker:up`: Start local Postgres for development
-- `pnpm run local:docker:down`: Stop local Postgres
+- `pnpm run stop`: Stop the local environment and remove its database
+- `pnpm run local:docker:up`: Start local Postgres and Hasura for development
+- `pnpm run local:docker:down`: Stop local Postgres and Hasura
 
 ### Code Quality
 
@@ -112,8 +112,23 @@ in `biome.json` excludes generated bindings, build output and lockfiles.
 
 ### Testing
 
-- `pnpm run test:build`: Compile handlers and tests to `dist-test`
-- `pnpm run test`: Compile, then run the compiled tests from `dist-test`
+Run `pnpm run codegen` after changing the schema or config. Envio writes project
+types to `.envio/types.d.ts`. Import types from `envio` and register events through
+`src/handlers/registry.ts`. The test adapter in `src/__tests__/v3-test-helpers.ts`
+runs those handlers against in-memory snapshots. The native routing tests in
+`src/__tests__/envio-routing.test.ts` use [Envio's `createTestIndexer()`](https://docs.envio.dev/docs/HyperIndex/testing)
+under `node:test` to simulate same-block discovery and indexed topic filters.
+Use a full local sync to validate SQL persistence and data parity.
+
+For one file, load the test environment before the handlers so production prefill
+settings cannot affect the fixtures.
+
+```bash
+node --import tsx --import ./src/__tests__/test-env-preload.ts --test src/__tests__/pool-events.test.ts
+```
+
+- `pnpm run test:build`: Type-check handlers and tests without emitting files
+- `pnpm run test`: Run the TypeScript tests directly with Node and `tsx`
 - `pnpm run test:coverage`: Generate coverage report
 - `pnpm run test:coverage:check`: Enforce 100% lines/functions/branches/statements
 
@@ -165,6 +180,12 @@ neverland-hyperindex/
 ## Configuration
 
 ### Network Configuration
+
+Envio **3.21.0** reads `chains` in `config.yaml`. On Monad (143), `block_throttle: 10`
+waits for ten new blocks before fetching near head. Catch-up can span larger ranges.
+A fixed `end_block` flushes the last partial range. Throughput and requests per minute
+still vary with block time, reorgs and contract discovery. See [deployment](DEPLOYMENT.md)
+for patch retirement and verification.
 
 The indexer is configured to track Neverland Protocol on Monad. Update `config.yaml` to:
 
@@ -382,7 +403,7 @@ docker exec neverland-postgres psql -U postgres -d envio -c "SELECT 1"
 **Out of memory:**
 
 - Increase Docker memory limit (Settings → Resources)
-- Adjust `ENVIO_THROTTLE_*` environment variables to reduce concurrency
+- Monitor `envio_source_request_total` by method and tune `block_throttle` for head batching
 
 ### Per-market aggregates and history
 

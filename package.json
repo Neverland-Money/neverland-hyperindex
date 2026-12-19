@@ -2,6 +2,10 @@
   "name": "neverland-hyperindex",
   "version": "1.1.0",
   "description": "Neverland Protocol Indexer - Envio HyperIndex",
+  "type": "module",
+  "engines": {
+    "node": ">=22.15.0"
+  },
   "scripts": {
     "codegen": "envio codegen",
     "dev": "envio dev",
@@ -18,10 +22,10 @@
     "format:check": "biome format .",
     "lint": "biome lint .",
     "lint:fix": "biome lint --write .",
-    "test:build": "tsc -p tsconfig.json --outDir dist-test --sourceMap",
-    "test": "npm run test:build && node --import ./dist-test/src/__tests__/test-env-preload.js --test-concurrency=2 --test dist-test/src/__tests__/*.test.js",
-    "test:coverage": "npm run test:build && c8 --reporter=text --reporter=lcov --reporter=html node --import ./dist-test/src/__tests__/test-env-preload.js --import ./dist-test/src/__tests__/coverage-preload.js --test-concurrency=2 --test dist-test/src/__tests__/*.test.js",
-    "test:coverage:check": "npm run test:build && c8 --check-coverage --lines 100 --functions 100 --branches 100 --statements 100 --reporter=text node --import ./dist-test/src/__tests__/test-env-preload.js --import ./dist-test/src/__tests__/coverage-preload.js --test-concurrency=2 --test dist-test/src/__tests__/*.test.js",
+    "test:build": "tsc --noEmit",
+    "test": "node --import tsx --import ./src/__tests__/test-env-preload.ts --test-concurrency=2 --test src/__tests__/*.test.ts",
+    "test:coverage": "c8 --reporter=text --reporter=lcov --reporter=html node --import tsx --import ./src/__tests__/test-env-preload.ts --import ./src/__tests__/coverage-preload.ts --test-concurrency=2 --test src/__tests__/*.test.ts",
+    "test:coverage:check": "c8 --check-coverage --lines 100 --functions 100 --branches 100 --statements 100 --reporter=text node --import tsx --import ./src/__tests__/test-env-preload.ts --import ./src/__tests__/coverage-preload.ts --test-concurrency=2 --test src/__tests__/*.test.ts",
     "type-check": "envio codegen && tsc --noEmit",
     "check:special-edition-config": "tsx scripts/check-special-edition-config.ts",
     "prepare": "husky",
@@ -67,7 +71,7 @@
   "author": "",
   "license": "BUSL-1.1",
   "dependencies": {
-    "envio": "^2.32.12",
+    "envio": "3.21.0",
     "viem": "^2.48.3"
   },
   "devDependencies": {

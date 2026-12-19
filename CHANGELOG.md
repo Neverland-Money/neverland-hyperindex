@@ -8,6 +8,12 @@ Newest first.
 
 ## Unreleased
 
+### Envio V3
+
+Envio 3.21.0 groups Monad head queries with `block_throttle: 10`. The time
+debounce and block quantization patches have been retired. The threshold
+controls head batching. Historical synchronization can still hit a rate limit.
+
 ### Treasury balances and rounding on withdrawals and repayments
 
 Pool fee mints now credit the treasury's aToken position and balance history. They add

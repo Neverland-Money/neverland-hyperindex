@@ -1,14 +1,8 @@
 /**
- * Pins the test environment itself.
- *
- * Deliberately imports neither `v3-test-helpers` nor any handler: 13 of the suite's test
- * files bypass that seam, so this file must prove the RUNNER-level preload
- * (`--import ./dist-test/src/__tests__/test-env-preload.js`, the compiled form of
- * `src/__tests__/test-env-preload.ts` that the v2 scripts run) is what protects them.
- *
- * Run it through `pnpm run test`; invoked directly with a bare `node --test` no preload is
- * loaded and the first assertion fails by design, which is the intended signal.
+ * Tests that bypass the handler adapter still need the runner preload to isolate
+ * prefill and operator configuration. This file deliberately bypasses the adapter.
  */
+import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -21,8 +15,9 @@ import {
   resetPrefillCache,
 } from '../helpers/prefill';
 
-// The scripts run the compiled suite from dist-test, so the flag names the compiled preload.
-const PRELOAD_FLAG = '--import ./dist-test/src/__tests__/test-env-preload.js';
+// envio v3 is ESM and the suite runs the TypeScript directly under tsx, so the flag names
+// the source preload rather than a compiled copy.
+const PRELOAD_FLAG = '--import ./src/__tests__/test-env-preload.ts';
 const CONCURRENCY_FLAG = '--test-concurrency=2';
 const TEST_SCRIPTS = ['test', 'test:coverage', 'test:coverage:check'];
 
@@ -58,18 +53,37 @@ test('the runner preload armed a safe environment', () => {
   assert.equal(isPrefillEnabled(), false, 'ordinary tests must run with prefill off');
 });
 
-test('every duplicated sentinel literal matches the one the guard compares against', () => {
-  // The preload and the seam are both dependency-free by design (they must run before the
-  // dist-test symlink exists), so the literal is duplicated in each. Pin every copy equal: a
-  // stale copy in the seam would turn the loud "still the sentinel" failure into a silent
-  // empty prefill.
-  for (const file of ['src/__tests__/test-env-preload.ts', 'src/__tests__/v3-test-helpers.ts']) {
-    const source = fs.readFileSync(path.resolve(process.cwd(), file), 'utf8');
-    assert.ok(
-      source.includes(`'${TEST_PREFILL_DIR_SENTINEL}'`),
-      `${file} and helpers/prefill.ts disagree on the sentinel value`
-    );
-  }
+test('a direct adapter import isolates prefill before registering handlers', () => {
+  const script = `
+    import './src/__tests__/v3-test-helpers.ts';
+    import { lookupHandler, lookupContractRegister } from './src/handlers/registry.ts';
+    console.log(JSON.stringify([
+      process.env.PREFILL_HISTORIC_EPOCHS,
+      process.env.PREFILL_DATA_DIR,
+      process.env.NEVERLAND_TEST_ENV,
+      typeof lookupHandler('DustToken', 'Transfer'),
+      typeof lookupContractRegister('PoolConfigurator', 'ReserveInitialized'),
+    ]));
+  `;
+  const result = execFileSync(
+    process.execPath,
+    ['--import', 'tsx', '--input-type=module', '--eval', script],
+    {
+      encoding: 'utf8',
+      env: {
+        PATH: process.env.PATH,
+        PREFILL_HISTORIC_EPOCHS: 'true',
+        PREFILL_DATA_DIR: 'operator-data',
+      },
+    }
+  );
+  assert.deepEqual(JSON.parse(result), [
+    'false',
+    TEST_PREFILL_DIR_SENTINEL,
+    '1',
+    'function',
+    'function',
+  ]);
 });
 
 test('an un-overridden data directory fails loudly rather than loading anything', () => {

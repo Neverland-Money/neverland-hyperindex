@@ -12,42 +12,55 @@ Runtime is Node **22.18.0** (`.nvmrc`), package manager **pnpm 10** (see `packag
 
 Three files are the source of truth, and they must stay in sync:
 
-- **`config.yaml`** — which networks/contracts/events to index, start blocks, `preload_handlers`, `field_selection`. Maps each contract to a `handler:` file.
+- **`config.yaml`** — which chains/contracts/events to index, start blocks, `block_throttle`, and `field_selection`. Maps each contract to a `handler:` file.
 - **`schema.graphql`** — the entity/enum definitions that become the DB tables and the GraphQL API.
 - **`src/handlers/*.ts`** — the event-handler logic.
 
-`pnpm run codegen` reads `config.yaml` + `schema.graphql` and regenerates the `generated/` directory (typed bindings, `handlerContext`, `TestHelpers`). **Handlers import types and the registration API from `'generated'` / `'../../generated'`.** After editing `config.yaml` or `schema.graphql` you must re-run codegen or types/handlers won't compile. `pnpm run type-check` runs `envio codegen` before `tsc --noEmit` for exactly this reason.
+Envio 3.21.0 generates `.envio/types.d.ts` from `config.yaml` and `schema.graphql`.
+The tracked `envio-env.d.ts` loads those bindings. Import types from `envio` and use
+`indexer.onEvent` from `src/handlers/registry.ts` for registrations. Run `pnpm run codegen`
+after either input changes. `pnpm run type-check` runs codegen before `tsc --noEmit`.
+Chain 143 uses native `block_throttle: 10` to batch head queries. Catch-up can fetch
+larger ranges.
 
 ## Common commands
 
 ```bash
 pnpm install                       # install deps
 pnpm run local:docker:up           # start local Postgres (Docker Desktop required)
-pnpm run codegen                   # regenerate generated/ after config.yaml or schema.graphql edits
+pnpm run codegen                   # regenerate .envio/types.d.ts after config.yaml or schema.graphql edits
 pnpm run dev                       # run local indexer with hot reload
 pnpm run type-check                # codegen + tsc --noEmit
 pnpm run format / lint / lint:fix  # Biome (see biome.json)
 ```
 
-Testing (Node's built-in `node:test`, compiled first via `tsc`):
+Node's test runner uses `tsx` to run TypeScript directly. Keep the test preload first
+so local environment settings cannot enable production prefill during tests.
 
 ```bash
-pnpm run test                      # tsc -> dist-test, then node --test dist-test/src/__tests__/*.test.js
-pnpm run test:build                # compile only
-pnpm run test:coverage             # c8 coverage report
+pnpm run test
+pnpm run test:build                # type-check without emitting files
+pnpm run test:coverage
 pnpm run test:coverage:check       # enforce 100% lines/functions/branches/statements
-
-# Run a single test file (build first, then point node --test at the compiled .js):
-pnpm run test:build && node --test dist-test/src/__tests__/pool-events.test.js
-# Filter by test name:
-pnpm run test:build && node --test --test-name-pattern="colliding" dist-test/src/__tests__/config-events.test.js
+node --import tsx --import ./src/__tests__/test-env-preload.ts --test src/__tests__/pool-events.test.ts
+node --import tsx --import ./src/__tests__/test-env-preload.ts --test --test-name-pattern="colliding" src/__tests__/config-events.test.ts
 ```
 
-Coverage is enforced at **100%** across the board, **except `src/handlers/lp.ts`**, which is excluded in `.c8rc.json` (the only c8 config c8 reads). The **husky `pre-commit` hook** runs the full gate: `codegen` → git-diff check → `format:check` → `lint` → `type-check` → `test:coverage:check`. CI (`.github/workflows/ci.yml`) runs `format:check`, `lint`, and a source-cleanliness diff. Prod/staging Docker Compose lifecycle lives in the `prod:*` / `staging:*` npm scripts and the `README.md`.
+The Husky pre-commit hook runs codegen, the source cleanliness check, formatting, lint,
+type-checking and coverage. The only handler excluded from coverage in `.c8rc.json`
+is `src/handlers/lp.ts`. CI checks formatting, lint and source cleanliness. See
+`README.md` for production and staging commands.
 
 ## Architecture / concepts that span multiple files
 
-### Two-phase preload execution (`preload_handlers: true`)
+### V3 handler scope
+
+Use `where` in the registration options to filter indexed parameters. Block
+handlers run on every configured chain by default, so narrow their scope with
+`where` when needed. This single-chain project has no block handlers.
+`pnpm run dev` keeps existing data. `pnpm run dev:restart` clears the local database.
+
+### Always-on two-phase preload execution
 
 Every handler runs **twice per event**: first a concurrent _preload_ pass to discover and batch DB reads (writes are no-ops), then a sequential pass with in-memory data. Consequences when editing handlers:
 
@@ -56,7 +69,7 @@ Every handler runs **twice per event**: first a concurrent _preload_ pass to dis
 
 ### Dynamic contract registration is forward-only
 
-Handlers register newly discovered contracts via `SomeEvent.contractRegister(...)` + `context.add<Name>(address)` (e.g. `PoolAddressesProvider.ProxyCreated → addPool/addPoolConfigurator`, `PoolConfigurator.ReserveInitialized → addAToken/…`, `LeaderboardConfig.LPPoolConfigured → addUniswapV2Pair/…`, `NFTPartnershipRegistry.PartnershipAdded → addPartnerNFT`). A dynamically added contract is indexed **only from the triggering block onward — no backfill.** When history predates the registration event, statically bootstrap the address in `config.yaml`; Envio dedupes on `(contractName, address)`, so the later registration event becomes a harmless no-op. See `docs/isolated-pool-indexing.md`.
+Register new contracts with `indexer.contractRegister({ contract, event }, callback)` and `context.chain.<Contract>.add(address)` (e.g. `PoolAddressesProvider.ProxyCreated → Pool.add/PoolConfigurator.add`, `PoolConfigurator.ReserveInitialized → AToken.add/…`, `LeaderboardConfig.LPPoolConfigured → UniswapV2Pair.add/…`, `NFTPartnershipRegistry.PartnershipAdded → PartnerNFT.add`). A dynamically added contract is indexed **only from the triggering block onward — no backfill.** When history predates the registration event, statically bootstrap the address in `config.yaml`; Envio dedupes on `(contractName, address)`, so the later registration event becomes a harmless no-op. See `docs/isolated-pool-indexing.md`.
 
 ⚠️ Envio does **not** dedupe across _different_ contract names. Statically-configured NFT collections (`STATIC_NFT_COLLECTION_ADDRESSES` in `helpers/constants.ts`) must never be re-registered as the dynamic `PartnerNFT`, or each `Transfer` fires two handlers and double-counts NFT balances. Keep that list in sync with the static NFT entries in `config.yaml`.
 
@@ -82,4 +95,11 @@ The active LP-points pool has changed over time and is gated by block-number cut
 
 ## Testing pattern
 
-Tests use the **native generated `TestHelpers`** loaded through the compatibility seam `src/__tests__/v3-test-helpers.ts` (it symlinks `generated/` into `dist-test/` and requires all handler modules so their `Contract.Event.handler(...)` registrations run before any `processEvent`). Pattern: `TestHelpers.MockDb.createMockDb()` → `TestHelpers.<Contract>.<Event>.createMockEvent({...})` → `processEvent({ event, mockDb })` → assert on `mockDb.entities.<Entity>.get(id)`. Tests set env gates (`ENVIO_ENABLE_EXTERNAL_CALLS='false'`, etc.) at the top of the file. Because tests run against compiled JS in `dist-test`, **run `test:build` (or `test`) after any source change** — stale `dist-test` output will silently test old code.
+`src/__tests__/v3-test-helpers.ts` supplies the in-memory `TestHelpers` adapter.
+It imports the handler modules, then looks up real handlers registered through
+`src/handlers/registry.ts`. Only tests record callbacks (`NEVERLAND_TEST_ENV=1`).
+Use `TestHelpers.MockDb.createMockDb()`, create a mock event, call
+`processEvent({ event, mockDb })`, and inspect the returned database. The adapter
+discards preload writes and applies the sequential pass to a copy. Use `createTestIndexer()` from
+`envio` for native event routing and filter tests, following `envio-routing.test.ts`.
+A full sync is needed to validate chain data and SQL persistence.

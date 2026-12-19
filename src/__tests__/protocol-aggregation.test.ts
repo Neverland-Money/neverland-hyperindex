@@ -21,7 +21,7 @@ import {
 } from '../helpers/protocolAggregation';
 import { processCashWithdrawal, TestHelpers, type MockDb } from './v3-test-helpers';
 
-import type { handlerContext } from '../../generated';
+import type { EvmOnEventContext as handlerContext } from 'envio';
 
 process.env.ENVIO_ENABLE_EXTERNAL_CALLS = 'false';
 process.env.ENVIO_ENABLE_ETH_CALLS = 'false';
@@ -555,6 +555,7 @@ for (const [action, tokenLog] of [
     const amount = 6n * UNIT;
     const index = useBurn ? RAY : (6n * RAY) / 5n;
     const reserve = mockDb.entities.Reserve.get(reserveId);
+    assert.ok(reserve);
     mockDb = mockDb.entities.Reserve.set({ ...reserve, liquidityIndex: index });
     if (!withdrawing) {
       const event = TestHelpers.VariableDebtToken.Burn.createMockEvent({
@@ -967,8 +968,10 @@ test('a fee mint preserves the points and collateral of an eligible treasury dep
 
   // An interest-only Mint must still settle an already enrolled deposit.
   const index = (6n * RAY) / 5n;
+  const priorReserve = mockDb.entities.Reserve.get(reserveId);
+  assert.ok(priorReserve);
   mockDb = mockDb.entities.Reserve.set({
-    ...mockDb.entities.Reserve.get(reserveId),
+    ...priorReserve,
     liquidityIndex: index,
   });
   const interest = TestHelpers.AToken.Mint.createMockEvent({
@@ -1042,8 +1045,10 @@ test('treasury mints preserve an existing deposit through partial and full withd
   });
   mockDb = await TestHelpers.AToken.Mint.processEvent({ event: deposit, mockDb });
   const index = (5n * RAY) / 4n;
+  const priorReserve = mockDb.entities.Reserve.get(reserveId);
+  assert.ok(priorReserve);
   mockDb = mockDb.entities.Reserve.set({
-    ...mockDb.entities.Reserve.get(reserveId),
+    ...priorReserve,
     liquidityIndex: index,
   });
   const mint = TestHelpers.AToken.Mint.createMockEvent({
@@ -1093,8 +1098,10 @@ test('transferring the last scaled aToken clears the deposit checkpoint and hist
   const receiver = '0x0000000000000000000000000000000000001009';
   const eventData = createEventDataFactory();
   const index = (5n * RAY) / 4n;
+  const priorReserve = seeded.entities.Reserve.get(reserveId);
+  assert.ok(priorReserve);
   let mockDb = seeded.entities.Reserve.set({
-    ...seeded.entities.Reserve.get(reserveId),
+    ...priorReserve,
     liquidityIndex: index,
   });
   const mint = TestHelpers.AToken.Mint.createMockEvent({
@@ -1374,8 +1381,10 @@ test('partial repayments through Mint and Burn preserve a real one-unit loan', a
     [31n, 0n, (101n * RAY) / 100n, 0, 30n],
     [4n, 5n, (12n * RAY) / 10n, 1, 29n],
   ] as const) {
+    const priorReserve = mockDb.entities.Reserve.get(reserveId);
+    assert.ok(priorReserve);
     mockDb = mockDb.entities.Reserve.set({
-      ...mockDb.entities.Reserve.get(reserveId),
+      ...priorReserve,
       variableBorrowIndex: index,
     });
     const event = TestHelpers.VariableDebtToken.Mint.createMockEvent({

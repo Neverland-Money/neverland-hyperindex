@@ -14,7 +14,7 @@ import zlib from 'node:zlib';
 
 import { EPOCH_DATES_OVERRIDES } from './constants';
 
-import type { handlerContext, UserEpochStats } from '../../generated';
+import type { EvmOnEventContext as handlerContext, UserEpochStats } from 'envio';
 
 /** Read at call time, not module load, so a deployment (or a test) can flip it. */
 export function isPrefillEnabled(): boolean {
@@ -24,11 +24,8 @@ export function isPrefillEnabled(): boolean {
 /**
  * Where the tide files live. Overridable so a container can mount them elsewhere.
  *
- * `envio start` launches the indexer from the generated subproject, so the process cwd is
- * `<repo>/generated`, not `<repo>`. Resolving `data` against cwd alone would therefore point at
- * `<repo>/generated/data`, which does not exist, and prefill would silently load nothing. Fall
- * back to the parent directory so the repo's own `data/` is found either way. Under test
- * `PREFILL_DATA_DIR` is always set, so the fallback only runs when a test unsets it on purpose.
+ * V3 starts in the project directory. Keep the parent lookup for tools invoked
+ * from a subdirectory. Tests set PREFILL_DATA_DIR to an isolated fixture path.
  */
 export function prefillDataDir(): string {
   const override = process.env.PREFILL_DATA_DIR;
