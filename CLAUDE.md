@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 An [Envio HyperIndex](https://docs.envio.dev/) indexer for the Neverland DeFi protocol on **Monad mainnet (chain id 143)**. It ingests on-chain events, runs TypeScript handlers over them, and writes entities to Postgres exposed via a Hasura/Envio GraphQL API. It indexes an Aave-V3-style lending market, DUST tokenomics + veDUST (`DustLock`) voting escrow, a points/leaderboard system, NFT partnership multipliers, LP-position points, and a profile-item shop.
 
-Runtime is Node **22.18.0** (`.nvmrc`), package manager **pnpm 10** (see `packageManager` in `package.json`). `dependencies` are only `envio` and `viem`.
+Runtime is Node **26.15.1** (`.nvmrc`), package manager **pnpm 10** (see `packageManager` in `package.json`). `dependencies` are only `envio` and `viem`.
 
 ## The codegen loop (read this first)
 

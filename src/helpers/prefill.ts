@@ -229,13 +229,7 @@ export function resetPrefillCache(): void {
 }
 
 type SnapshotColumnType =
-  | 'bigint'
-  | 'int'
-  | 'float'
-  | 'text'
-  | 'bool'
-  | 'textArray'
-  | 'bigintArray';
+  'bigint' | 'int' | 'float' | 'text' | 'bool' | 'textArray' | 'bigintArray';
 
 type SnapshotColumn = { readonly name: string; readonly type: SnapshotColumnType };
 

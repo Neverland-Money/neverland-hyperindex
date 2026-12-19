@@ -3,7 +3,7 @@
 How to deploy the Neverland HyperIndex indexer. Written for both humans and agents operating the
 production host.
 
-Runtime is Node **22.18.0** (`.nvmrc`), package manager **pnpm 10**, Envio **3.21.0**, chain
+Runtime is Node **26.15.1** (`.nvmrc`), package manager **pnpm 10**, Envio **3.21.0**, chain
 **Monad mainnet (143)**.
 
 ---

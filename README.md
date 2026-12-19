@@ -24,8 +24,8 @@ Built with [Envio HyperIndex](https://www.envio.dev/), this indexer leverages:
 
 ## Requirements
 
-- Node.js 22.18.0 (see `.nvmrc`)
-- pnpm 10.29.3 (see `packageManager` in `package.json`)
+- Node.js 26.15.1 (see `.nvmrc`)
+- pnpm 10 (use the version pinned by `packageManager` in `package.json`)
 - Docker Desktop (for local development only)
 
 ## Quickstart
