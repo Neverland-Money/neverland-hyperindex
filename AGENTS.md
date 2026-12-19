@@ -48,8 +48,8 @@ node --import tsx --import ./src/__tests__/test-env-preload.ts --test --test-nam
 
 The Husky pre-commit hook runs codegen, the source cleanliness check, formatting, lint,
 type-checking and coverage. The only handler excluded from coverage in `.c8rc.json`
-is `src/handlers/lp.ts`. CI checks formatting, lint and source cleanliness. See
-`README.md` for production and staging commands.
+is `src/handlers/lp.ts`. CI checks formatting, lint, types, and source cleanliness.
+See `README.md` for production and staging commands.
 
 ## Architecture / concepts that span multiple files
 
@@ -69,13 +69,13 @@ Every handler runs **twice per event**: first a concurrent _preload_ pass to dis
 
 ### Dynamic contract registration is forward-only
 
-Register new contracts with `indexer.contractRegister({ contract, event }, callback)` and `context.chain.<Contract>.add(address)` (e.g. `PoolAddressesProvider.ProxyCreated → Pool.add/PoolConfigurator.add`, `PoolConfigurator.ReserveInitialized → AToken.add/…`, `LeaderboardConfig.LPPoolConfigured → UniswapV2Pair.add/…`, `NFTPartnershipRegistry.PartnershipAdded → PartnerNFT.add`). A dynamically added contract is indexed **only from the triggering block onward — no backfill.** When history predates the registration event, statically bootstrap the address in `config.yaml`; Envio dedupes on `(contractName, address)`, so the later registration event becomes a harmless no-op. See `docs/isolated-pool-indexing.md`.
+Register new contracts with `indexer.contractRegister({ contract, event }, callback)` and `context.chain.<Contract>.add(address)` (e.g. `PoolAddressesProvider.ProxyCreated → Pool.add/PoolConfigurator.add`, `PoolConfigurator.ReserveInitialized → AToken.add/…`, `LeaderboardConfig.LPPoolConfigured → UniswapV2Pair.add/…`, `NFTPartnershipRegistry.PartnershipAdded → PartnerNFT.add`). A dynamically added contract is indexed **only from the triggering block onward — no backfill.** When history predates the registration event, statically bootstrap the address in `config.yaml`; Envio dedupes on `(contractName, address)`, so the later registration event becomes a harmless no-op.
 
 ⚠️ Envio does **not** dedupe across _different_ contract names. Statically-configured NFT collections (`STATIC_NFT_COLLECTION_ADDRESSES` in `helpers/constants.ts`) must never be re-registered as the dynamic `PartnerNFT`, or each `Transfer` fires two handlers and double-counts NFT balances. Keep that list in sync with the static NFT entries in `config.yaml`.
 
 ### Entity keying (pool-parametric, DRY across markets)
 
-The lending layer is written to support multiple Aave markets from the same handlers. Reserves/positions/points key by `${asset}-${poolId}` (poolId = `PoolAddressesProvider` address) and resolve token roles via per-token `SubToken` rows. This is why the isolated pools — `neverland-pendle-ausd` (shares the AUSD asset with canonical) and `neverland-pendle-shmon` (shares WMON) — coexist without collisions and their lending activity rolls into the **same** leaderboard automatically; scoring never filters by market. Each isolated market's `PoolAddressesProvider` is statically bootstrapped in `config.yaml` because neither is registered in the on-chain registry yet and dynamic registration is forward-only. Regression-pinned by `config-events.test.ts`; runbook in `docs/isolated-pool-indexing.md`.
+The lending layer is written to support multiple Aave markets from the same handlers. Reserves/positions/points key by `${asset}-${poolId}` (poolId = `PoolAddressesProvider` address) and resolve token roles via per-token `SubToken` rows. This is why the isolated pools — `neverland-pendle-ausd` (shares the AUSD asset with canonical) and `neverland-pendle-shmon` (shares WMON) — coexist without collisions and their lending activity rolls into the **same** leaderboard automatically; scoring never filters by market. Each isolated market's `PoolAddressesProvider` is statically bootstrapped in `config.yaml` because neither is registered in the on-chain registry yet and dynamic registration is forward-only. Regression-pinned by `config-events.test.ts`; a new isolated market adds its provider there and to `config.yaml`.
 
 ### Leaderboard / points / settlement
 

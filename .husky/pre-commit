@@ -1,7 +1,18 @@
-set -e
+#!/usr/bin/env sh
+# Husky runs this hook with `sh -e`.
 
+# Check the tracked binding against the index even if codegen ran earlier.
+# Compare other files before and after so unrelated unstaged edits can stay.
+snapshot() {
+  { git diff --no-ext-diff --binary; git ls-files --others --exclude-standard; } | git hash-object --stdin
+}
+before=$(snapshot)
 pnpm run codegen
-git diff --exit-code -- . ':(exclude)generated' ':(exclude)coverage' ':(exclude)dist-test' ':(exclude)*.lcov'
+pnpm run check:bindings
+if [ "$(snapshot)" != "$before" ]; then
+  echo "pnpm run codegen changed tracked or unignored files; review and stage them." >&2
+  exit 1
+fi
 
 pnpm run format:check
 pnpm run lint

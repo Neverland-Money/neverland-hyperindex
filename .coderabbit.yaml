@@ -24,9 +24,11 @@ reviews:
             src/helpers/prefill.ts,src/handlers/shared.ts,src/handlers/leaderboard*.ts,
             src/handlers/lp*.ts,src/helpers/points.ts,src/helpers/lpGrowthMath.ts,
             src/helpers/constants.ts,scripts/export-*.ts,scripts/compare-leaderboard-parity.ts,
-            patches/**,docker-compose*.yml,*.sh,pnpm-workspace.yaml
+            docker-compose*.yml,*.sh,pnpm-workspace.yaml
         - files: README.md
           applyTo: "config.yaml,schema.graphql,package.json,.github/workflows/**,scripts/**"
+    multi_repo_analysis:
+      automatic_linking_mode: auto
     merge_risk_instructions: >-
       Explain whether a change would alter persisted balances, settled Tides or GraphQL
       consumers. Identify any replay, snapshot or deployment steps needed for existing

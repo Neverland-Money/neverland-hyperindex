@@ -57,6 +57,7 @@ services:
     working_dir: /app
     environment:
       - NODE_ENV=production
+      - HUSKY=0
       - ENVIO_API_TOKEN=${ENVIO_API_TOKEN}
       - HASURA_GRAPHQL_ENDPOINT=http://hasura-staging:8080/v1/metadata
       - HASURA_GRAPHQL_ADMIN_SECRET=${HASURA_ADMIN_SECRET:-admin-secret}

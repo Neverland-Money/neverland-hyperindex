@@ -8,6 +8,7 @@
   },
   "scripts": {
     "codegen": "envio codegen",
+    "check:bindings": "git ls-files --error-unmatch -- envio-env.d.ts && git diff --no-ext-diff --exit-code -- envio-env.d.ts",
     "dev": "envio dev",
     "dev:restart": "envio dev -r",
     "start": "envio start",

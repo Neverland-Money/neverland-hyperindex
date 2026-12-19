@@ -580,7 +580,7 @@ query {
 This project maintains high code quality standards:
 
 - **Pre-commit hooks**: Enforce code generation cleanliness, formatting, linting, type checks, and the coverage gate
-- **CI/CD**: Enforce formatting, linting, and generated-source cleanliness
+- **CI**: Enforce formatting, linting, type checks, and generated-source cleanliness
 - **Test Coverage**: Require 100% statements, branches, functions, and lines for included sources; `src/handlers/lp.ts` is the sole executable coverage exception
 - **Type Safety**: Strict TypeScript configuration
 
