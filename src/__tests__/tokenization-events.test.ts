@@ -359,7 +359,7 @@ test('aToken burn updates balances and reserve totals', async () => {
 
   const updatedReserve = mockDb.entities.Reserve.get(reserveId);
   assert.equal(updatedReserve?.totalATokenSupply, 900n);
-  assert.equal(updatedReserve?.availableLiquidity, 900n);
+  assert.equal(updatedReserve?.availableLiquidity, 1000n);
   assert.equal(updatedReserve?.totalLiquidity, 900n);
   assert.equal(updatedReserve?.totalLiquidityAsCollateral, 100n);
 });
@@ -681,6 +681,8 @@ test('balance transfers create user reserves and adjust collateral totals', asyn
   const toReserve = mockDb.entities.UserReserve.get(toId);
   mockDb = mockDb.entities.UserReserve.set({
     ...fromReserve,
+    scaledATokenBalance: 100n,
+    currentATokenBalance: 100n,
     usageAsCollateralEnabledOnUser: true,
   });
   mockDb = mockDb.entities.UserReserve.set({

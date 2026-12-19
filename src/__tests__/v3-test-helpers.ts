@@ -254,10 +254,12 @@ function makeContext(snapshot: Snapshot, isPreload = false): Ctx {
       return row;
     },
     getOrCreate: async (row: EntityRow) => snapshot.get(name)?.get(row.id) ?? row,
-    getWhere: async (filter: Record<string, { _eq?: unknown }>) =>
+    getWhere: async (filter: Record<string, { _eq?: unknown; _gt?: bigint }>) =>
       [...(snapshot.get(name)?.values() ?? [])].filter(row =>
         Object.entries(filter).every(
-          ([field, op]) => op?._eq === undefined || (row as any)[field] === op._eq
+          ([field, op]) =>
+            (op?._eq === undefined || (row as any)[field] === op._eq) &&
+            (op?._gt === undefined || (row as any)[field] > op._gt)
         )
       ),
     set: (row: EntityRow) => {

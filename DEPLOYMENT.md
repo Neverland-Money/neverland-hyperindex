@@ -170,6 +170,14 @@ Copy `.env.production` to `.env` and fill in secrets. Only `environment:` entrie
 
 ## 4. Deploy
 
+### Rollback
+
+Keep the previous color and its database intact until validation is complete.
+To roll back, switch traffic to that color. Never cold-rebuild the previous
+version from the new prefill files. Its reader lacks the Tide 12 cutoff and
+would restore at Tide 11 end + 1, before the settlement gap closes. It also
+passes the new numeric arrays as strings where the handlers require BigInts.
+
 ### Treasury balances
 
 Include the lending balance fix in the next planned blue/green deployment. Build the
@@ -197,9 +205,17 @@ Only `Pool.Repay` contributes to daily repayment volume and bonuses. Liquidation
 still reduce the borrower's debt. For spot checks of a full repayment after the
 lending core upgrade, confirm that both the scaled debt and open reserve count
 reflect the closure. A genuine one-unit loan must remain open.
-`PendingATokenDebit` is a new table. Every row should clear in the same transaction.
+`PendingATokenDebit` and `PendingReserveCash` link token logs to the corresponding
+Pool actions. Each row should clear in the same transaction.
 `PendingGatewayWithdrawal.scaledAmount` stores the shares sent to the gateway.
-All six counts below should be zero on the candidate at a complete block.
+`UserReservePoints.lastEligibleDepositRaw` is nullable so the current prefill
+files still load. Mixed positions store eligible raw units separately from their
+full public token and USD balances. Keep the existing frozen files intact.
+Prefill counts each user’s open positions from `UserReserve.scaledDebt > 0`.
+The Tide 11 snapshot overstates this count for 214 users, so a restart alone
+cannot correct it. Check the last query below after a fresh replay.
+
+At a complete block all seven counts below should be zero.
 
 ```sql
 SELECT count(*) AS negative_positions FROM "UserReserve"
@@ -213,10 +229,11 @@ SELECT count(*) AS invalid_fee_balances FROM "UserReserve"
 WHERE "scaledTreasuryFees" < 0 OR "scaledTreasuryFees" > "scaledATokenBalance";
 
 SELECT count(*) AS negative_baselines FROM "UserReservePoints"
-WHERE "lastDepositTokens" < 0 OR "lastDepositUsd" < 0
+WHERE "lastDepositTokens" < 0 OR "lastDepositUsd" < 0 OR "lastEligibleDepositRaw" < 0
    OR "lastBorrowTokens" < 0 OR "lastBorrowUsd" < 0;
 
 SELECT count(*) AS unmatched_atoken_debits FROM "PendingATokenDebit";
+SELECT count(*) AS unmatched_reserve_cash FROM "PendingReserveCash";
 
 WITH debts AS (
   SELECT "user_id", count(*) AS open_reserves FROM "UserReserve"

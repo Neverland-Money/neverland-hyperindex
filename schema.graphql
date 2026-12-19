@@ -658,6 +658,8 @@ type UserReservePoints {
   lastDepositIndex: Float!
   lastBorrowIndex: Float!
   lastDepositTokens: Float!
+  # Eligible underlying in raw units at the last checkpoint for positions with fee shares.
+  lastEligibleDepositRaw: BigInt
   lastBorrowTokens: Float!
   depositPoints: BigInt!
   borrowPoints: BigInt!
@@ -1020,6 +1022,13 @@ type PendingATokenDebit {
   logIndex: Int!
   # Only present when part of the balance came from protocol fees.
   eligibleAmount: BigInt
+}
+
+# Links a token log to the following Pool action within a transaction.
+# Consumed as soon as the Pool confirms the cash amount.
+type PendingReserveCash {
+  id: ID!
+  historyId: String!
 }
 
 # Dust Token Tracking

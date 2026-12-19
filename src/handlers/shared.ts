@@ -62,7 +62,6 @@ import type {
   LeaderboardEpoch,
   LeaderboardState,
   PriceOracleAsset,
-  UserReserve,
   EvmOnEventContext as handlerContext,
 } from 'envio';
 
@@ -1060,6 +1059,16 @@ export async function updateUserTokenList(
     tokenIds,
     lastUpdate: timestamp,
   });
+}
+
+export type ReserveCashAction = 'supply' | 'borrow' | 'repayment';
+
+export function pendingReserveCashId(
+  txHash: string,
+  reserveId: string,
+  action: ReserveCashAction
+): string {
+  return `${txHash}:${reserveId}:${action}`;
 }
 
 export function pendingATokenDebitId(txHash: string, holder: string, reserveId: string): string {
@@ -2088,6 +2097,7 @@ export async function getOrCreateUserReservePoints(
       lastDepositIndex: 0,
       lastBorrowIndex: 0,
       lastDepositTokens: 0,
+      lastEligibleDepositRaw: undefined,
       lastBorrowTokens: 0,
       depositPoints: 0n,
       borrowPoints: 0n,
@@ -2589,6 +2599,7 @@ export function getCurrentBalancesFromScaled(
   },
   userReserve: {
     scaledATokenBalance: bigint;
+    scaledTreasuryFees?: bigint;
     scaledDebt: bigint;
     currentATokenBalance: bigint;
     currentDebt: bigint;
@@ -2596,26 +2607,19 @@ export function getCurrentBalancesFromScaled(
   timestamp: number,
   indexOverride?: IndexOverride,
   directional = false
-): { supply: bigint; debt: bigint } {
-  if (timestamp < reserve.lastUpdateTimestamp && !indexOverride) {
-    return {
-      supply: userReserve.currentATokenBalance,
-      debt: userReserve.currentDebt,
-    };
-  }
-
-  const liquidityIndex =
-    indexOverride?.liquidityIndex ?? getReserveNormalizedIncome(reserve, timestamp);
-  const variableBorrowIndex =
-    indexOverride?.variableBorrowIndex ?? getReserveNormalizedVariableDebt(reserve, timestamp);
+): { supply: bigint; debt: bigint; eligibleSupply: bigint | undefined } {
+  const historical = timestamp < reserve.lastUpdateTimestamp && !indexOverride;
+  const liquidityIndex = historical
+    ? 0n
+    : (indexOverride?.liquidityIndex ?? getReserveNormalizedIncome(reserve, timestamp));
+  const variableBorrowIndex = historical
+    ? 0n
+    : (indexOverride?.variableBorrowIndex ?? getReserveNormalizedVariableDebt(reserve, timestamp));
+  const rounding = directional ? 'floor' : 'half-up';
 
   const supply =
     userReserve.scaledATokenBalance > 0n && liquidityIndex > 0n
-      ? tokenBalance(
-          userReserve.scaledATokenBalance,
-          liquidityIndex,
-          directional ? 'floor' : 'half-up'
-        )
+      ? tokenBalance(userReserve.scaledATokenBalance, liquidityIndex, rounding)
       : userReserve.currentATokenBalance;
 
   const debt =
@@ -2623,7 +2627,18 @@ export function getCurrentBalancesFromScaled(
       ? tokenBalance(userReserve.scaledDebt, variableBorrowIndex, directional ? 'ceil' : 'half-up')
       : userReserve.currentDebt;
 
-  return { supply, debt };
+  // Rounding the full balance first would also prorate its rounding error.
+  // For a missing historical index the caller can use the saved checkpoint.
+  const fees = userReserve.scaledTreasuryFees;
+  let eligibleSupply: bigint | undefined = supply;
+  if (fees) {
+    const ordinary = userReserve.scaledATokenBalance - fees;
+    if (ordinary <= 0n) eligibleSupply = 0n;
+    else
+      eligibleSupply =
+        liquidityIndex > 0n ? tokenBalance(ordinary, liquidityIndex, rounding) : undefined;
+  }
+  return { supply, debt, eligibleSupply };
 }
 
 export async function updatePriceOracleIndex(
@@ -2700,15 +2715,6 @@ type AccrueOptions = {
   combinedMultiplierBps?: bigint;
 };
 
-// Keep full balances in the API. Between balance changes, fees and deposits
-// grow at the same index, so their scaled shares apply to either checkpoint.
-function eligibleDeposit(amount: bigint, position: UserReserve): bigint {
-  const { scaledATokenBalance, scaledTreasuryFees } = position;
-  if (!scaledTreasuryFees) return amount;
-  if (scaledTreasuryFees >= scaledATokenBalance) return 0n;
-  return (amount * (scaledATokenBalance - scaledTreasuryFees)) / scaledATokenBalance;
-}
-
 export async function accruePointsForUserReserve(
   context: handlerContext,
   userId: string,
@@ -2766,7 +2772,11 @@ export async function accruePointsForUserReserve(
           reserve.lastUpdateTimestamp
         )
       : undefined;
-  const { supply: currentSupplyBI, debt: currentBorrowBI } = getCurrentBalancesFromScaled(
+  const {
+    supply: currentSupplyBI,
+    eligibleSupply,
+    debt: currentBorrowBI,
+  } = getCurrentBalancesFromScaled(
     reserve,
     userReserve,
     balanceTimestamp,
@@ -2879,10 +2889,14 @@ export async function accruePointsForUserReserve(
     return BigInt(Math.floor(tokens * scale));
   };
 
-  const depositTokensScaledForAccrual = eligibleDeposit(
-    useEpochBaseline ? currentSupplyBI : toScaledTokens(urp.lastDepositTokens, reserve.decimals),
-    userReserve
-  );
+  // The public token and USD fields always include fees. Persist an exact
+  // checkpoint for mixed positions so a later index cannot reprice accrual.
+  const eligibleDepositRaw = eligibleSupply ?? urp.lastEligibleDepositRaw ?? 0n;
+  const depositTokensScaledForAccrual = useEpochBaseline
+    ? eligibleDepositRaw
+    : userReserve.scaledTreasuryFees
+      ? (urp.lastEligibleDepositRaw ?? eligibleDepositRaw)
+      : toScaledTokens(urp.lastDepositTokens, reserve.decimals);
   const borrowTokensScaledForAccrual = useEpochBaseline
     ? currentBorrowBI
     : toScaledTokens(urp.lastBorrowTokens, reserve.decimals);
@@ -2944,6 +2958,7 @@ export async function accruePointsForUserReserve(
     depositPoints: urp.depositPoints + depositPointsScaled,
     borrowPoints: urp.borrowPoints + borrowPointsScaled,
     lastDepositTokens: currentDepositTokens,
+    lastEligibleDepositRaw: userReserve.scaledTreasuryFees ? eligibleDepositRaw : undefined,
     lastBorrowTokens: currentBorrowTokens,
     lastDepositUsd: currentDepositUsd,
     lastBorrowUsd: currentBorrowUsd,
@@ -3173,7 +3188,11 @@ export async function settlePointsForUser(
               reserve.lastUpdateTimestamp
             )
           : undefined;
-      const { supply: currentSupplyBI, debt: currentDebtBI } = getCurrentBalancesFromScaled(
+      const {
+        supply: currentSupplyBI,
+        eligibleSupply,
+        debt: currentDebtBI,
+      } = getCurrentBalancesFromScaled(
         reserve,
         userReserve,
         balanceTimestamp,
@@ -3208,7 +3227,10 @@ export async function settlePointsForUser(
 
       const priceUsd = Number(priceOracleAsset.priceInEth) / E8_DIVISOR;
       const supplyTokens = toDecimal(
-        eligibleDeposit(currentSupplyBI, userReserve),
+        eligibleSupply ??
+          (await context.UserReservePoints.get(`${normalizedUserId}:${userReserveId}`))
+            ?.lastEligibleDepositRaw ??
+          0n,
         reserve.decimals
       );
       const borrowTokens = toDecimal(currentDebtBI, reserve.decimals);

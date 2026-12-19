@@ -17,11 +17,13 @@ import {
   awardDailyRepayPoints,
   awardDailyWithdrawPoints,
   pendingATokenDebitId,
+  pendingReserveCashId,
+  type ReserveCashAction,
 } from './shared';
 import { calculateGrowth, toDecimal } from '../helpers/math';
 import { getCurrentDay } from '../helpers/points';
 import { getHistoryEntityId } from '../helpers/entityHelpers';
-import { updateReserveUsdValues } from '../helpers/protocolAggregation';
+import { reserveUtilization, updateReserveUsdValues } from '../helpers/protocolAggregation';
 import { normalizeAddress, FLASH_LOAN_PREMIUM_TO_TREASURY_BLOCK } from '../helpers/constants';
 
 async function resolvePoolId(context: handlerContext, contractAddress: string): Promise<string> {
@@ -219,6 +221,69 @@ async function maybeStoreEpochEndReserveSnapshot(
   });
 }
 
+async function takeCashHistory(
+  context: handlerContext,
+  txHash: string,
+  reserveId: string,
+  action: ReserveCashAction
+) {
+  const id = pendingReserveCashId(txHash, reserveId, action);
+  const pending = await context.PendingReserveCash.get(id);
+  if (pending) context.PendingReserveCash.deleteUnsafe(id);
+  return pending?.historyId;
+}
+
+// The token logs describe changes in rounded balances. Only the Pool action
+// gives the underlying cash flow. A liquidation can affect both sides of one
+// reserve, so each leg reads the latest state before updating its aggregates.
+async function updateReserveCash(
+  context: handlerContext,
+  reserveId: string,
+  timestamp: number,
+  {
+    supply = 0n,
+    withdrawal = 0n,
+    borrow = 0n,
+    repayment = 0n,
+    liquidated = 0n,
+    collateralPayout = 0n,
+  }: {
+    supply?: bigint;
+    withdrawal?: bigint;
+    borrow?: bigint;
+    repayment?: bigint;
+    liquidated?: bigint;
+    collateralPayout?: bigint;
+  },
+  historyId: string | undefined
+) {
+  const reserve = await context.Reserve.get(reserveId);
+  if (!reserve) return;
+  const cash = {
+    availableLiquidity:
+      reserve.availableLiquidity + supply + repayment - withdrawal - borrow - collateralPayout,
+    lifetimeLiquidity: reserve.lifetimeLiquidity + supply,
+    lifetimeWithdrawals: reserve.lifetimeWithdrawals + withdrawal,
+    lifetimeBorrows: reserve.lifetimeBorrows + borrow,
+    lifetimeRepayments: reserve.lifetimeRepayments + repayment,
+    lifetimeLiquidated: reserve.lifetimeLiquidated + liquidated,
+  };
+  const updated = { ...reserve, ...cash };
+  context.Reserve.set(updated);
+  await updateReserveUsdValues(context, reserveId, reserve.underlyingAsset, timestamp);
+  // Keep the original token log ID and its snapshot of the token balances.
+  if (historyId) {
+    const history = await context.ReserveParamsHistoryItem.get(historyId);
+    if (history)
+      context.ReserveParamsHistoryItem.set({
+        ...history,
+        ...cash,
+        utilizationRate: reserveUtilization(history.totalLiquidity, cash.availableLiquidity),
+      });
+  }
+  return updated;
+}
+
 indexer.onEvent({ contract: 'Pool', event: 'Supply' }, async ({ event, context }) => {
   try {
     // context.log.debug(`Processing Supply event for user ${event.params.onBehalfOf}`);
@@ -237,6 +302,15 @@ indexer.onEvent({ contract: 'Pool', event: 'Supply' }, async ({ event, context }
     const callerId = normalizeAddress(event.params.user);
     const userReserveId = `${userId}-${reserveId}`;
 
+    await updateReserveCash(
+      context,
+      reserveId,
+      Number(event.block.timestamp),
+      {
+        supply: event.params.amount,
+      },
+      await takeCashHistory(context, event.transaction.hash, reserveId, 'supply')
+    );
     await getOrCreateUser(context, userId);
     await getOrCreateUser(context, callerId);
 
@@ -328,7 +402,15 @@ indexer.onEvent({ contract: 'Pool', event: 'Withdraw' }, async ({ event, context
   const poolId = await resolvePoolId(context, event.srcAddress);
   const asset = normalizeAddress(event.params.reserve);
   const reserveId = `${asset}-${poolId}`;
+  const amount = event.params.amount;
   const debit = await takeATokenDebit(context, txHash, event.params.user, reserveId);
+  const reserve = await updateReserveCash(
+    context,
+    reserveId,
+    timestamp,
+    { withdrawal: amount },
+    debit && getHistoryEntityId(txHash, debit.logIndex)
+  );
   if (!debit) return;
 
   // Keep the token log's identity and owner, including through a gateway.
@@ -337,7 +419,6 @@ indexer.onEvent({ contract: 'Pool', event: 'Withdraw' }, async ({ event, context
   const receiver = normalizeAddress(event.params.to);
   const userReserveId = `${user}-${reserveId}`;
   const id = `${txHash}:${debit.logIndex}:${userReserveId}`;
-  const amount = event.params.amount;
   const assetPriceUSD = await getAssetPriceUSD(context, asset, timestamp);
   context.RedeemUnderlying.set({
     id,
@@ -366,17 +447,7 @@ indexer.onEvent({ contract: 'Pool', event: 'Withdraw' }, async ({ event, context
     logIndex: debit.logIndex,
   });
 
-  const historyId = getHistoryEntityId(txHash, debit.logIndex);
-  const history = await context.ReserveParamsHistoryItem.get(historyId);
-  if (history) {
-    context.ReserveParamsHistoryItem.set({
-      ...history,
-      lifetimeWithdrawals: history.lifetimeWithdrawals + amount,
-    });
-  }
-  const reserve = await context.Reserve.get(reserveId);
   if (!reserve) return;
-  context.Reserve.set({ ...reserve, lifetimeWithdrawals: reserve.lifetimeWithdrawals + amount });
 
   const eligible = debit.eligibleAmount ?? amount;
   if (eligible === 0n) return;
@@ -414,6 +485,15 @@ indexer.onEvent({ contract: 'Pool', event: 'Borrow' }, async ({ event, context }
     const userId = normalizeAddress(event.params.onBehalfOf);
     const userReserveId = `${userId}-${reserveId}`;
 
+    await updateReserveCash(
+      context,
+      reserveId,
+      Number(event.block.timestamp),
+      {
+        borrow: event.params.amount,
+      },
+      await takeCashHistory(context, event.transaction.hash, reserveId, 'borrow')
+    );
     await getOrCreateUser(context, userId);
     await getOrCreateUser(context, normalizeAddress(event.params.user));
 
@@ -533,7 +613,16 @@ indexer.onEvent({ contract: 'Pool', event: 'Repay' }, async ({ event, context })
   // A debt token debit also occurs on liquidation. Only the pool confirms
   // repayment and its exact amount, including repayments on behalf of others.
   const timestamp = Number(event.block.timestamp);
-  const reserve = await context.Reserve.get(reserveId);
+  const historyId = await takeCashHistory(context, event.transaction.hash, reserveId, 'repayment');
+  const reserve = event.params.useATokens
+    ? await context.Reserve.get(reserveId)
+    : await updateReserveCash(
+        context,
+        reserveId,
+        timestamp,
+        { repayment: event.params.amount },
+        historyId
+      );
   if (reserve) {
     const activity = await getOrCreateUserDailyActivity(
       context,
@@ -705,18 +794,31 @@ indexer.onEvent({ contract: 'Pool', event: 'LiquidationCall' }, async ({ event, 
     const debtReserveId = `${debtAsset}-${poolId}`;
     const userId = normalizeAddress(event.params.user);
 
-    if (!event.params.receiveAToken) {
-      await takeATokenDebit(context, event.transaction.hash, userId, collateralReserveId);
-    }
+    const txHash = event.transaction.hash;
+    const debit = event.params.receiveAToken
+      ? undefined
+      : await takeATokenDebit(context, txHash, userId, collateralReserveId);
 
-    const collateralReserve = await context.Reserve.get(collateralReserveId);
-    if (collateralReserve) {
-      context.Reserve.set({
-        ...collateralReserve,
-        lifetimeLiquidated:
-          collateralReserve.lifetimeLiquidated + event.params.liquidatedCollateralAmount,
-      });
-    }
+    const timestamp = Number(event.block.timestamp);
+    await updateReserveCash(
+      context,
+      debtReserveId,
+      timestamp,
+      {
+        repayment: event.params.debtToCover,
+      },
+      await takeCashHistory(context, txHash, debtReserveId, 'repayment')
+    );
+    await updateReserveCash(
+      context,
+      collateralReserveId,
+      timestamp,
+      {
+        liquidated: event.params.liquidatedCollateralAmount,
+        collateralPayout: event.params.receiveAToken ? 0n : event.params.liquidatedCollateralAmount,
+      },
+      debit && getHistoryEntityId(txHash, debit.logIndex)
+    );
 
     await getOrCreateUser(context, userId);
     await getOrCreateUser(context, normalizeAddress(event.params.liquidator));

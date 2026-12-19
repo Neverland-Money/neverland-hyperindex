@@ -54,6 +54,11 @@ export interface ReserveUsdDelta {
   revenueUsd?: { deltaProtocolUsd: number; deltaSupplyUsd: number };
 }
 
+export function reserveUtilization(total: bigint, available: bigint): number {
+  if (total <= 0n) return 0;
+  return Number(((total - available) * 100000000n) / total) / 1e8;
+}
+
 /**
  * Updates USD values for a specific Reserve and its aggregate
  * Called from ReserveDataUpdated and other Reserve-modifying handlers
@@ -74,13 +79,7 @@ export async function updateReserveUsdValues(
   const priceUsd = Number(priceE8) / 1e8;
   const decimals = reserve.decimals;
 
-  // Calculate utilization rate: 1 - (available / total)
-  let utilizationRate = 0;
-  if (reserve.totalLiquidity > 0n) {
-    const utilized = reserve.totalLiquidity - reserve.availableLiquidity;
-    const utilizationE8 = (utilized * 100000000n) / reserve.totalLiquidity;
-    utilizationRate = Number(utilizationE8) / 1e8;
-  }
+  const utilizationRate = reserveUtilization(reserve.totalLiquidity, reserve.availableLiquidity);
 
   // Update Reserve price and utilization fields
   context.Reserve.set({

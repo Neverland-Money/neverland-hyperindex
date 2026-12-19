@@ -5,6 +5,7 @@
 
 import { indexer } from './registry';
 import { applyTokenChange, tokenBalance, toDecimal } from '../helpers/math';
+import { updateOpenDebtCount } from '../helpers/openDebt';
 import {
   isGatewayAddress,
   KNOWN_GATEWAYS,
@@ -26,6 +27,8 @@ import {
   awardDailySupplyPoints,
   awardDailyBorrowPoints,
   pendingATokenDebitId,
+  pendingReserveCashId,
+  type ReserveCashAction,
 } from './shared';
 import { updateReserveUsdValues } from '../helpers/protocolAggregation';
 import { createDefaultReserve, getHistoryEntityId } from '../helpers/entityHelpers';
@@ -188,9 +191,8 @@ indexer.onEvent({ contract: 'AToken', event: 'Mint' }, async ({ event, context }
       context.Reserve.set({
         ...reserve,
         totalATokenSupply,
+        // These totals track token supply. Pool.Supply reports the underlying cash.
         totalLiquidity: reserve.totalLiquidity + userBalanceChange,
-        availableLiquidity: reserve.availableLiquidity + userBalanceChange,
-        lifetimeLiquidity: reserve.lifetimeLiquidity + userBalanceChange,
         totalSupplies: reserve.totalSupplies + userBalanceChange,
         totalLiquidityAsCollateral,
       });
@@ -202,7 +204,8 @@ indexer.onEvent({ contract: 'AToken', event: 'Mint' }, async ({ event, context }
       reserveId,
       timestamp,
       event.transaction.hash,
-      Number(event.logIndex)
+      Number(event.logIndex),
+      isDeposit ? 'supply' : undefined
     );
   }
 
@@ -316,7 +319,6 @@ async function handleATokenDebit(
     context.Reserve.set({
       ...reserve,
       totalATokenSupply: reserve.totalATokenSupply - userBalanceChange,
-      availableLiquidity: reserve.availableLiquidity - userBalanceChange,
       totalLiquidity: reserve.totalLiquidity - userBalanceChange,
       totalSupplies: reserve.totalSupplies - userBalanceChange,
       totalLiquidityAsCollateral: liquidityAsCollateral,
@@ -481,17 +483,20 @@ indexer.onEvent({ contract: 'AToken', event: 'BalanceTransfer' }, async ({ event
       currentATokenBalance,
       index,
     });
+    return currentATokenBalance - tokenBalance(position.scaledATokenBalance, index, rounding);
   }
 
+  let recipientDelta = 0n;
+  let senderDelta = 0n;
   if (toUserReserve) {
-    recordTransfer(
+    recipientDelta = recordTransfer(
       toUserReserve,
       toUserReserve.scaledATokenBalance + scaledAmount,
       toUserReserve.scaledTreasuryFees
     );
   }
   if (fromUserReserve) {
-    recordTransfer(
+    senderDelta = recordTransfer(
       fromUserReserve,
       subtractBalance(fromUserReserve.scaledATokenBalance, scaledAmount),
       subtractBalance(fromUserReserve.scaledTreasuryFees, scaledAmount)
@@ -510,29 +515,15 @@ indexer.onEvent({ contract: 'AToken', event: 'BalanceTransfer' }, async ({ event
 
   const reserve = await context.Reserve.get(reserveId);
   if (reserve && fromUserReserve && toUserReserve) {
-    // Use currentAmount for collateral totals to match actual liquidity
-    if (
-      fromUserReserve.usageAsCollateralEnabledOnUser &&
-      !toUserReserve.usageAsCollateralEnabledOnUser
-    ) {
-      context.Reserve.set({
-        ...reserve,
-        totalLiquidityAsCollateral:
-          reserve.totalLiquidityAsCollateral > currentAmount
-            ? reserve.totalLiquidityAsCollateral - currentAmount
-            : 0n,
-      });
-    } else if (
-      !fromUserReserve.usageAsCollateralEnabledOnUser &&
-      toUserReserve.usageAsCollateralEnabledOnUser
-    ) {
-      context.Reserve.set({
-        ...reserve,
-        totalLiquidityAsCollateral: reserve.totalLiquidityAsCollateral + currentAmount,
-      });
-    } else {
-      return;
-    }
+    // Rounding applies to each holder's balance at the transfer index.
+    const fromCollateral = fromUserReserve.usageAsCollateralEnabledOnUser;
+    if (fromCollateral === toUserReserve.usageAsCollateralEnabledOnUser) return;
+    context.Reserve.set({
+      ...reserve,
+      totalLiquidityAsCollateral: fromCollateral
+        ? subtractBalance(reserve.totalLiquidityAsCollateral, -senderDelta)
+        : reserve.totalLiquidityAsCollateral + recipientDelta,
+    });
 
     await updateReserveUsdValues(context, reserveId, subToken.underlyingAssetAddress, timestamp);
 
@@ -776,8 +767,6 @@ indexer.onEvent({ contract: 'VariableDebtToken', event: 'Mint' }, async ({ event
       totalCurrentDebt: newReserveCurrentDebt,
       lifetimeScaledDebt: newLifetimeScaledDebt,
       lifetimeCurrentDebt: newLifetimeCurrentDebt,
-      lifetimeBorrows: reserve.lifetimeBorrows + userBalanceChange,
-      availableLiquidity: reserve.availableLiquidity - userBalanceChange,
     });
 
     // Update USD aggregates
@@ -793,17 +782,12 @@ indexer.onEvent({ contract: 'VariableDebtToken', event: 'Mint' }, async ({ event
       reserveId,
       Number(event.block.timestamp),
       event.transaction.hash,
-      Number(event.logIndex)
+      Number(event.logIndex),
+      userBalanceChange > 0n ? 'borrow' : undefined
     );
   }
 
-  const user = await context.User.get(userAddress);
-  if (user && userReserve.scaledDebt === 0n && newScaledDebt > 0n) {
-    context.User.set({
-      ...user,
-      borrowedReservesCount: user.borrowedReservesCount + 1,
-    });
-  }
+  await updateOpenDebtCount(context, userAddress, userReserve.scaledDebt, newScaledDebt);
 
   const historyId = `${userReserveId}:${event.transaction.hash}:${event.logIndex}`;
   context.VTokenBalanceHistoryItem.set({
@@ -907,8 +891,6 @@ async function handleRepayment(
       ...reserve,
       totalScaledDebt: newReserveScaledDebt,
       totalCurrentDebt: newReserveCurrentDebt,
-      lifetimeRepayments: reserve.lifetimeRepayments + userBalanceChange,
-      availableLiquidity: reserve.availableLiquidity + userBalanceChange,
     });
 
     // Update USD aggregates
@@ -924,7 +906,8 @@ async function handleRepayment(
       reserveId,
       Number(event.block.timestamp),
       event.transaction.hash,
-      Number(event.logIndex)
+      Number(event.logIndex),
+      'repayment'
     );
   }
 
@@ -946,15 +929,7 @@ async function handleRepayment(
     BigInt(event.block.number)
   );
 
-  if (userReserve.scaledDebt > 0n && newScaledDebt === 0n) {
-    const user = await context.User.get(userAddress);
-    if (user && user.borrowedReservesCount > 0) {
-      context.User.set({
-        ...user,
-        borrowedReservesCount: user.borrowedReservesCount - 1,
-      });
-    }
-  }
+  await updateOpenDebtCount(context, userAddress, userReserve.scaledDebt, newScaledDebt);
 }
 
 indexer.onEvent(
@@ -1032,7 +1007,8 @@ async function recordReserveParamsHistory(
   reserveId: string,
   timestamp: number,
   txHash: string,
-  logIndex: number
+  logIndex: number,
+  action?: ReserveCashAction
 ): Promise<void> {
   const reserve = await context.Reserve.get(reserveId);
   // Defensive only: all eight call sites are already inside an `if (reserve)` block, so this
@@ -1042,6 +1018,12 @@ async function recordReserveParamsHistory(
   if (!reserve) return;
 
   const id = getHistoryEntityId(txHash, logIndex);
+  if (action) {
+    context.PendingReserveCash.set({
+      id: pendingReserveCashId(txHash, reserveId, action),
+      historyId: id,
+    });
+  }
   context.ReserveParamsHistoryItem.set({
     id,
     reserve_id: reserveId,

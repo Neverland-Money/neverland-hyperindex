@@ -103,7 +103,10 @@ test('a missing lending checkpoint keeps its history only for a proven closed po
       type: classify('double precision', null),
     })),
   ];
-  const corrected = { columns, rows: [] };
+  const corrected = {
+    columns: [...columns, { name: 'lastEligibleDepositRaw', type: classify('numeric', null) }],
+    rows: [],
+  };
   const settled = {
     columns,
     rows: [['u:r', '9007199254740993', '2000', '1e-6', '2e-6', '3e-6', '4e-6']],
@@ -112,7 +115,7 @@ test('a missing lending checkpoint keeps its history only for a proven closed po
     keepSettledFields(corrected, settled, ['totalPoints'], '0', new Set(closed));
   assert.throws(() => restore(['other:r']), /missing a checkpoint for u:r/);
   assert.deepEqual(restore(['u:r']).rows, [
-    ['u:r', '9007199254740993', '2000', '0', '0', '0', '0'],
+    ['u:r', '9007199254740993', '2000', '0', '0', '0', '0', null],
   ]);
 });
 

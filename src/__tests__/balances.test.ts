@@ -107,3 +107,37 @@ test('reserve normalized helpers return early for zero or stale timestamps', () 
   assert.equal(getReserveNormalizedIncome(reserveFresh, 200), 2n * RAY);
   assert.equal(getReserveNormalizedVariableDebt(reserveFresh, 200), 3n * RAY);
 });
+
+test('eligible shares follow the selected historical index and rounding mode', () => {
+  const reserve = {
+    liquidityIndex: 2n * RAY,
+    liquidityRate: 0n,
+    variableBorrowIndex: RAY,
+    variableBorrowRate: 0n,
+    lastUpdateTimestamp: 2000,
+  };
+  const position = {
+    scaledATokenBalance: 6n,
+    scaledTreasuryFees: 1n,
+    scaledDebt: 0n,
+    currentATokenBalance: 7n,
+    currentDebt: 0n,
+  };
+  const override = { liquidityIndex: (15n * RAY) / 10n, variableBorrowIndex: RAY };
+  const balances = getCurrentBalancesFromScaled(reserve, position, 1000);
+  assert.equal(balances.supply, 7n);
+  assert.equal(balances.eligibleSupply, undefined);
+  assert.equal(
+    getCurrentBalancesFromScaled(reserve, position, 1000, override, true).eligibleSupply,
+    7n
+  );
+  assert.equal(
+    getCurrentBalancesFromScaled(reserve, position, 1000, override, false).eligibleSupply,
+    8n
+  );
+  assert.equal(
+    getCurrentBalancesFromScaled(reserve, { ...position, scaledTreasuryFees: 0n }, 1000)
+      .eligibleSupply,
+    7n
+  );
+});
