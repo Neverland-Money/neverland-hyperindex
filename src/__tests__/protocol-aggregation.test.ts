@@ -1223,6 +1223,39 @@ test('a rounded withdrawal leaves a zero position and records the full amount', 
   assert.equal(mockDb.entities.Reserve.get(reserveId)?.lifetimeWithdrawals, 7n);
 });
 
+test('a partial withdrawal debits the token delta and records the Pool amount', async () => {
+  const { mockDb: seeded, reserveId } = seedActiveMarket();
+  const eventData = createEventDataFactory();
+  const user = ADDRESSES.user;
+  const positionId = `${user}-${reserveId}`;
+  const mint = TestHelpers.AToken.Mint.createMockEvent({
+    caller: user,
+    onBehalfOf: user,
+    value: 6n,
+    balanceIncrease: 0n,
+    index: (11n * RAY) / 10n,
+    ...eventData(TIDE_9_BLOCK, TIDE_9_START, ADDRESSES.aTokenA),
+  });
+  let mockDb = await TestHelpers.AToken.Mint.processEvent({ event: mint, mockDb: seeded });
+  // Six shares display as 7 at index 1.2. Paying out 5 burns five shares, so the
+  // rounded balance falls by 6 in the token log while the Pool reports 5.
+  const burn = TestHelpers.AToken.Burn.createMockEvent({
+    from: user,
+    target: user,
+    value: 5n,
+    balanceIncrease: 1n,
+    index: (12n * RAY) / 10n,
+    ...eventData(TIDE_9_BLOCK + 1, TIDE_9_START + 1, ADDRESSES.aTokenA),
+  });
+  mockDb = await processCashWithdrawal(mockDb, burn, ADDRESSES.pool, ADDRESSES.assetA, 5n);
+
+  const position = mockDb.entities.UserReserve.get(positionId);
+  assert.equal(position?.scaledATokenBalance, 1n);
+  assert.equal(position?.currentATokenBalance, 1n);
+  assert.equal(mockDb.entities.RedeemUnderlying.getAll()[0].amount, 5n);
+  assert.equal(mockDb.entities.Reserve.get(reserveId)?.lifetimeWithdrawals, 5n);
+});
+
 test('a liquidation smaller than accrued interest reduces debt through Mint without a repayment bonus', async () => {
   const { mockDb: seeded, reserveId } = seedActiveMarket();
   const eventData = createEventDataFactory();

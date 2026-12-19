@@ -52,6 +52,7 @@ lending balances and open debt counts. The loader restores those fields directly
 From Tide 9 onward, loading and verification require the next Tide's start time.
 The loader also checks that the snapshot belongs to the last frozen Tide.
 The export and verification commands reject empty, malformed and reversed ranges.
+The snapshot export refuses any boundary except the last block before the next Tide.
 
 The local replay at `82f6f2d` matched all 6,403 finalized rows for Tides 9–11
 on the public index. Recomputing those Tides with the lending changes would

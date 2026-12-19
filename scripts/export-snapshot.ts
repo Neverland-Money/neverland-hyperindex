@@ -23,13 +23,18 @@
  *
  * If a lending change would rescore settled Tides, pass the old scoring replay in --docker
  * and the corrected replay in --lending-docker. Both must stop at the same handoff block.
+ *
+ * The handoff block must be the last block before the next Tide starts. The loader restores
+ * the image at that Tide's first event, which would undo any later change in the settlement
+ * gap, so the export checks the boundary against block timestamps from Monad RPC.
  */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 
-import { parseCsv } from './export-tides';
+import { monadChain } from '../src/helpers/viem';
+import { optionValue, parseCsv } from './export-tides';
 
 /**
  * Entities settlement writes that `export-tides.ts` does not cover. Every one of these is
@@ -289,6 +294,24 @@ export function keepSettledFields(
   return { columns: corrected.columns, rows };
 }
 
+/**
+ * The loader restores the image at the next Tide's first event, so every row the settlement
+ * gap changed after the boundary would revert to its boundary value. Only the last block
+ * before that Tide opens covers the whole gap.
+ */
+export function assertBoundaryCoversGap(
+  boundaryBlock: number,
+  boundaryTimestamp: number,
+  nextBlockTimestamp: number,
+  nextTideStart: number
+): void {
+  if (boundaryTimestamp < nextTideStart && nextBlockTimestamp >= nextTideStart) return;
+  throw new Error(
+    `block ${boundaryBlock} (timestamp ${boundaryTimestamp}, next block ${nextBlockTimestamp}) ` +
+      `is not the last block before the next Tide opens at ${nextTideStart}`
+  );
+}
+
 function checkBoundary(boundaryBlock: number, container?: string): number {
   // `--boundary-block` is only a label written into the file; the DATA comes from whatever the
   // database currently holds. Exporting from a database that has run past the boundary produces
@@ -347,12 +370,43 @@ function checkLendingState(container?: string): void {
   }
 }
 
-function main(): void {
+function nextTideStart(lastTide: number, container?: string): number {
+  const start = Number(
+    psql(
+      `select coalesce(nullif("startTime", 0), "scheduledStartTime")
+       from "LeaderboardEpoch" where "epochNumber" = ${lastTide + 1}`,
+      container
+    ).trim()
+  );
+  if (!Number.isSafeInteger(start) || start <= 0) {
+    throw new Error(`cannot read the start of Tide ${lastTide + 1}`);
+  }
+  return start;
+}
+
+async function blockTimestamp(blockNumber: number): Promise<number> {
+  const url = process.env.RPC_URL_143 ?? monadChain.rpcUrls.default.http[0];
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'eth_getBlockByNumber',
+      params: [`0x${blockNumber.toString(16)}`, false],
+    }),
+  });
+  const body = (await response.json()) as { result?: { timestamp?: string } | null };
+  const timestamp = Number(body.result?.timestamp);
+  if (!response.ok || !Number.isSafeInteger(timestamp)) {
+    throw new Error(`cannot read the timestamp of block ${blockNumber}`);
+  }
+  return timestamp;
+}
+
+async function main(): Promise<void> {
   const argv = process.argv.slice(2);
-  const at = (flag: string) => {
-    const i = argv.indexOf(flag);
-    return i >= 0 ? argv[i + 1] : undefined;
-  };
+  const at = (flag: string) => optionValue(argv, flag);
   const boundaryRaw = at('--boundary-block');
   if (!boundaryRaw) throw new Error('--boundary-block is required');
   const boundaryBlock = Number(boundaryRaw);
@@ -367,6 +421,13 @@ function main(): void {
     throw new Error('scoring and lending replays ended on different Tides');
   }
   checkLendingState(lending ?? container);
+
+  const nextStart = nextTideStart(lastTide, container);
+  const [boundaryTime, nextBlockTime] = await Promise.all([
+    blockTimestamp(boundaryBlock),
+    blockTimestamp(boundaryBlock + 1),
+  ]);
+  assertBoundaryCoversGap(boundaryBlock, boundaryTime, nextBlockTime, nextStart);
 
   const tables: Record<string, TableDump> = {};
   for (const table of SNAPSHOT_TABLES) {
@@ -420,4 +481,9 @@ function main(): void {
   }
 }
 
-if (process.argv[1] && process.argv[1].endsWith('export-snapshot.ts')) main();
+if (process.argv[1] && process.argv[1].endsWith('export-snapshot.ts')) {
+  main().catch(error => {
+    console.error(error);
+    process.exitCode = 1;
+  });
+}

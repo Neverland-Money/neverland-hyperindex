@@ -7,7 +7,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 
-import { classify, keepSettledFields } from '../../scripts/export-snapshot';
+import {
+  assertBoundaryCoversGap,
+  classify,
+  keepSettledFields,
+} from '../../scripts/export-snapshot';
 import {
   EPOCH_FIELDS,
   STAT_FIELDS,
@@ -15,6 +19,7 @@ import {
   diffRows,
   encodeDocument,
   normalizeEpochRow,
+  optionValue,
   parseCsv,
   rowsToObjects,
   tideRange,
@@ -33,6 +38,17 @@ test('Tide selection is explicit for exports and inclusive for verification', ()
   assert.throws(() => tideRange(['--verify', '--tides']), /Invalid --tides/);
   assert.throws(() => tideRange(['--verify', '--tides=11-9']), /Invalid --tides/);
   assert.throws(() => tideRange(['--tides=9', '--tides', '10']), /once/);
+});
+
+test('an export option given without a value is refused instead of read as absent', () => {
+  assert.equal(optionValue(['--docker', 'scores', '--out', '/tmp/x'], '--out'), '/tmp/x');
+  assert.equal(optionValue(['--', '--lending-docker', 'lending'], '--lending-docker'), 'lending');
+  assert.equal(optionValue(['--docker', 'scores'], '--lending-docker'), undefined);
+  assert.throws(
+    () => optionValue(['--docker', 'scores', '--lending-docker'], '--lending-docker'),
+    /--lending-docker needs a value/
+  );
+  assert.throws(() => optionValue(['--out', '--docker', 'scores'], '--out'), /--out needs a value/);
 });
 
 test('the verifier checks the expected Tide and cutoff even with matching score rows', () => {
@@ -124,6 +140,26 @@ test('corrected user debt counts retain the original points relationship', () =>
     ['u', 'u', '0'],
     ['new', null, '1'],
   ]);
+});
+
+test('the snapshot boundary must be the last block before the next Tide opens', () => {
+  const start = 1795534200;
+  assert.doesNotThrow(() => assertBoundaryCoversGap(125039690, start - 1, start, start));
+  assert.doesNotThrow(() => assertBoundaryCoversGap(125039690, start - 1, start + 1, start));
+  // An earlier block in the gap leaves later gap changes for the restore to undo.
+  assert.throws(
+    () => assertBoundaryCoversGap(125039689, start - 1, start - 1, start),
+    /block 125039689 .* is not the last block before the next Tide opens at 1795534200/
+  );
+  assert.throws(
+    () => assertBoundaryCoversGap(125030000, start - 3600, start - 3600, start),
+    /not the last block/
+  );
+  // A boundary at the start already carries an event of the next Tide.
+  assert.throws(
+    () => assertBoundaryCoversGap(125039691, start, start, start),
+    /not the last block/
+  );
 });
 
 test('every column is cast to text so numeric never becomes a float', () => {

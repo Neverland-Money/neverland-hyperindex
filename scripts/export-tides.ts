@@ -236,6 +236,18 @@ export function tideRange(argv: readonly string[]): [number, number] {
   return [first, last];
 }
 
+/**
+ * The operand after `flag`, or undefined when the flag is absent. A flag without an operand
+ * is an error: treating it as absent would silently fall back to another database or to data/.
+ */
+export function optionValue(argv: readonly string[], flag: string): string | undefined {
+  const i = argv.indexOf(flag);
+  if (i < 0) return undefined;
+  const value = argv[i + 1];
+  if (value === undefined || value.startsWith('--')) throw new Error(`${flag} needs a value`);
+  return value;
+}
+
 /* c8 ignore start -- I/O and CLI wiring; the pure functions above carry the tests. */
 
 function psql(sql: string, container?: string): string {
@@ -261,10 +273,7 @@ function psql(sql: string, container?: string): string {
 
 function main(): void {
   const argv = process.argv.slice(2);
-  const at = (flag: string): string | undefined => {
-    const i = argv.indexOf(flag);
-    return i >= 0 ? argv[i + 1] : undefined;
-  };
+  const at = (flag: string): string | undefined => optionValue(argv, flag);
   const container = at('--docker');
   const verify = argv.includes('--verify');
   const [first, last] = tideRange(argv);

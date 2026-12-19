@@ -133,6 +133,8 @@ For the Tide 11 handoff, run two isolated local indexes with
 `82f6f2d` for `SCORE_DB` and the lending fix for `LENDING_DB`. Both variables name
 local Postgres containers. Run the current exporters from the repository root.
 Use a scratch directory until the source rows and the new index have been checked.
+Verify only the Tides exported from `SCORE_DB`. A replay without prefill recomputes
+Tides 1–8, which can differ from the frozen files copied below.
 Select a positive Tide number or an inclusive ascending range with `--tides`.
 Omitting the flag in verification mode checks Tides 1–11.
 
@@ -142,11 +144,15 @@ cp data/tide-{1..8}.json.gz "$out/"
 pnpm run export:tides -- --docker "$SCORE_DB" --tides 9-11 --out "$out"
 pnpm run export:snapshot -- --docker "$SCORE_DB" --lending-docker "$LENDING_DB" \
   --boundary-block 125039690 --out "$out"
-pnpm run verify:tides -- --docker "$SCORE_DB" --tides 1-11 --out "$out"
+pnpm run verify:tides -- --docker "$SCORE_DB" --tides 9-11 --out "$out"
 ```
 
 The exporter requires the same progress block, end block and closed Tide on both
-databases. The scoring replay supplies historical points, buckets and lifetime
+databases. It reads the timestamps of the boundary block and the next block from
+`RPC_URL_143`, or the Monad endpoint in `src/helpers/viem.ts`, and refuses any
+boundary other than the last block before the next Tide starts. The loader restores
+the snapshot at that Tide's first event, which would undo later changes in the gap.
+The scoring replay supplies historical points, buckets and lifetime
 totals. The lending replay supplies users, reserve lists, balance checkpoints and
 their oracle indices. The exporter keeps the original `User.points_id` and the
 three cumulative point fields in `UserReservePoints`. When a single replay
@@ -225,6 +231,11 @@ Fee mints add balance history and can create positions and points baselines.
 Withdrawals smaller than accrued interest can add redemption and transaction rows.
 Repayments with aTokens and liquidations can remove spurious redemptions from both
 tables. Inspect those deltas. Only cash withdrawals should have a redemption.
+Self and zero-value aToken transfers no longer register either party, so addresses
+whose only aToken activity was such a transfer can be missing from `User`,
+`UserReserveList`, `UserLeaderboardState` and `UserDailyActivity`. If validation
+reports one of these tables, confirm that its missing rows belong to such addresses
+before declaring it.
 Only `Pool.Repay` contributes to daily repayment volume and bonuses. Liquidations
 still reduce the borrower's debt. For spot checks of a full repayment after the
 lending core upgrade, confirm that both the scaled debt and open reserve count
