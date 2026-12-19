@@ -15,7 +15,8 @@ Runtime is Node **26.15.1** (`.nvmrc`), package manager **pnpm 10**, Envio **3.2
 - **Empty installation** — use the [first-time setup](#first-time).
 - **Blue/green V3 installation** — use `bluegreen.sh` in `neverland-hyperindex-ops`.
   It renders `docker-compose.color.yml` for each color. `prod:update` cannot
-  recreate `indexer-blue` or `indexer-green`.
+  recreate `indexer-blue` or `indexer-green`. Meet the
+  [ops image prerequisite](#ops-image-prerequisite) first.
 - **Standalone V3 installation** — use the [routine update](#routine-v3-update)
   only if the schema, stored data and service configuration remain compatible.
 
@@ -23,6 +24,14 @@ The indexer container uses `node:26.15.1-trixie-slim`. Envio's native addon need
 Alpine (musl) images fail at codegen. The container installs `curl` for the healthcheck and the
 ops scripts, then runs `pnpm install --frozen-lockfile && pnpm run codegen && pnpm run start`.
 **There is no manual patch step and no build step** — see below.
+
+### Ops image prerequisite
+
+`bluegreen.sh` renders each color from `compose.tmpl.yml` in `neverland-hyperindex-ops`. Before
+any V2 migration or V3 update through `bluegreen.sh`, the indexer service there must use the
+glibc image `node:26.15.1-trixie-slim` and install `curl` with `apt-get`, as
+`docker-compose.prod.yml` does. An Alpine image fails at codegen; see
+[troubleshooting](#6-troubleshooting).
 
 ---
 
@@ -182,7 +191,8 @@ Do not use `prod:deploy`, `prod:up`, `prod:update`, `prod:restart:indexer`,
    color. Verify that each color already has its own checkout in
    `/opt/neverland/apps/indexer-<color>`. The script updates the idle checkout.
    Each color has its own Compose project, Postgres volume and Hasura instance,
-   with metadata stored in that color's database.
+   with metadata stored in that color's database. Confirm the
+   [ops image prerequisite](#ops-image-prerequisite).
 2. Use `bluegreen.sh deploy <v3-ref> --expect <idle-color>` without
    `--auto-flip`. Check the target before confirming. This resets the idle
    color's volume. Replay from the configured start blocks with
