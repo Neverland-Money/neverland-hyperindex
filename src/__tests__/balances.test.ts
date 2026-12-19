@@ -141,3 +141,26 @@ test('eligible shares follow the selected historical index and rounding mode', (
     7n
   );
 });
+
+test('a position holding only treasury fees has no eligible supply, even without an index', () => {
+  const reserve = {
+    liquidityIndex: 2n * RAY,
+    liquidityRate: 0n,
+    variableBorrowIndex: RAY,
+    variableBorrowRate: 0n,
+    lastUpdateTimestamp: 2000,
+  };
+  const feesOnly = {
+    scaledATokenBalance: 6n,
+    scaledTreasuryFees: 6n,
+    scaledDebt: 0n,
+    currentATokenBalance: 12n,
+    currentDebt: 0n,
+  };
+  // A historical timestamp has no index, but zero ordinary shares are still exact,
+  // so callers must not fall back to an older eligible-deposit checkpoint.
+  const historical = getCurrentBalancesFromScaled(reserve, feesOnly, 1000);
+  assert.equal(historical.supply, 12n);
+  assert.equal(historical.eligibleSupply, 0n);
+  assert.equal(getCurrentBalancesFromScaled(reserve, feesOnly, 2000).eligibleSupply, 0n);
+});

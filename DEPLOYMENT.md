@@ -13,10 +13,15 @@ Runtime is Node **26.15.1** (`.nvmrc`), package manager **pnpm 10**, Envio **3.2
 - **Existing V2 installation** — follow the [isolated V3 migration](#migrate-from-v2-to-v3).
   Leave the serving checkout, database and Hasura metadata intact.
 - **Empty installation** — use the [first-time setup](#first-time).
-- **Existing V3 installation** — use the [routine update](#routine-v3-update)
+- **Blue/green V3 installation** — use `bluegreen.sh` in `neverland-hyperindex-ops`.
+  It renders `docker-compose.color.yml` for each color. `prod:update` cannot
+  recreate `indexer-blue` or `indexer-green`.
+- **Standalone V3 installation** — use the [routine update](#routine-v3-update)
   only if the schema, stored data and service configuration remain compatible.
 
-The container itself runs `pnpm install --frozen-lockfile && pnpm run codegen && pnpm run start`.
+The indexer container uses `node:26.15.1-trixie-slim`. Envio's native addon needs glibc, so
+Alpine (musl) images fail at codegen. The container installs `curl` for the healthcheck and the
+ops scripts, then runs `pnpm install --frozen-lockfile && pnpm run codegen && pnpm run start`.
 **There is no manual patch step and no build step** — see below.
 
 ---
@@ -333,14 +338,18 @@ pnpm run prod:up:tunnel                     # add the public Cloudflare tunnel
 
 ### Routine V3 update
 
-These commands reuse the current storage and container environment. Use them
-only for compatible V3 code changes that require no replay. For V2, follow the
-[isolated migration](#migrate-from-v2-to-v3).
+Use this only for a standalone `docker-compose.prod.yml` stack that can reuse its
+V3 data without a replay. For other installations,
+[choose a deployment path](#choose-a-deployment-path).
 
 ```bash
-git pull
-pnpm run prod:restart:indexer   # re-runs install + codegen + start inside the container
+pnpm run prod:update
 ```
+
+This runs `git pull` and recreates only the `indexer` service. It applies changes
+to the image and environment while preserving named volumes. Use
+`prod:restart:indexer` only when the image and container settings, including
+values from `.env`, are unchanged.
 
 `pnpm run prod:upgrade` (`zero-downtime-update.sh`) swaps volumes and stops the
 serving stack. It cannot preserve a running V2 color for rollback.
@@ -394,7 +403,8 @@ curl -s https://monad.hypersync.xyz/height
 | High request volume | Catch-up, retries or small head batches | Check the version and threshold above, then inspect progress, errors and requests by method |
 | historic Tides show wrong points | ran with `PREFILL_HISTORIC_EPOCHS=false` | restore from backup, or resync with prefill on |
 | prefill silently did nothing | `PREFILL_DATA_DIR` relative or empty; `data/*.json.gz` missing | set `/app/data`, confirm artifacts present |
-| `apk add` / `pnpm install` fails in container | host network/DNS/MTU issue on the docker network | check the bridge network can reach the internet |
+| `apt-get` / `pnpm install` fails in container | host network/DNS/MTU issue on the docker network | check the bridge network can reach the internet |
+| codegen fails with `Error loading shared library ld-linux-x86-64.so.2` | Alpine (musl) image; Envio's addon needs glibc | use the Debian image from `docker-compose.prod.yml` |
 | Hasura unhealthy after resync | metadata references dropped tables | restart hasura after the indexer has created the schema |
 
 ---

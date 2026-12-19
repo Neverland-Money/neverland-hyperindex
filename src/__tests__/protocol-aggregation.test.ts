@@ -1453,6 +1453,57 @@ test('debt reconstruction switches separately at each lending core upgrade', () 
   }
 });
 
+test('settlement values balances with the rounding of the block on each side of the upgrade', async () => {
+  const cutover = 85_624_557;
+  const other = '0x0000000000000000000000000000000000001009';
+  const timestamp = TIDE_9_START + 3600;
+  const activityId = `${ADDRESSES.user}:9:${Math.floor(timestamp / SECONDS_PER_DAY)}`;
+  // Three shares at 1.5 hold 4.5 tokens: half-up gives 5, the upgrade floors to 4.
+  // Three debt shares at 1.1 owe 3.3: half-up gives 3, the upgrade rounds up to 4.
+  for (const [block, supplyUnits, debtUnits] of [
+    [cutover - 1, 5, 3],
+    [cutover, 4, 4],
+  ] as const) {
+    assert.equal(usesDirectionalRounding(ADDRESSES.pool, block), block >= cutover);
+    const { mockDb: seeded, reserveId } = seedActiveMarket();
+    const reserve = seeded.entities.Reserve.get(reserveId);
+    assert.ok(reserve);
+    let mockDb = seeded.entities.Reserve.set({
+      ...reserve,
+      liquidityIndex: (15n * RAY) / 10n,
+      variableBorrowIndex: (11n * RAY) / 10n,
+      lastUpdateTimestamp: timestamp,
+    });
+    mockDb = mockDb.entities.UserReserve.set({
+      id: `${ADDRESSES.user}-${reserveId}`,
+      pool_id: ADDRESSES.pool,
+      user_id: ADDRESSES.user,
+      reserve_id: reserveId,
+      scaledATokenBalance: 3n,
+      scaledTreasuryFees: 0n,
+      currentATokenBalance: 4n,
+      scaledDebt: 3n,
+      currentDebt: 4n,
+      liquidityRate: 0n,
+      variableBorrowIndex: (11n * RAY) / 10n,
+      usageAsCollateralEnabledOnUser: false,
+      lastUpdateTimestamp: timestamp,
+    });
+    // Sending one share settles the sender on its balance before the transfer.
+    const transfer = TestHelpers.AToken.BalanceTransfer.createMockEvent({
+      from: ADDRESSES.user,
+      to: other,
+      value: 1n,
+      index: (15n * RAY) / 10n,
+      ...createEventDataFactory()(block, timestamp, ADDRESSES.aTokenA),
+    });
+    mockDb = await TestHelpers.AToken.BalanceTransfer.processEvent({ event: transfer, mockDb });
+    const activity = mockDb.entities.UserDailyActivity.get(activityId);
+    assertApprox(activity?.dailySupplyUsdHighwater ?? 0, (supplyUnits / 1e6) * 2, 1e-12);
+    assertApprox(activity?.dailyBorrowUsdHighwater ?? 0, (debtUnits / 1e6) * 2, 1e-12);
+  }
+});
+
 test('partial repayments through Mint and Burn preserve a real one-unit loan', async () => {
   const { mockDb: seeded, reserveId } = seedActiveMarket();
   const eventData = createEventDataFactory();
@@ -1539,6 +1590,39 @@ test('a full repayment closes the reserve even when the two rounded deltas diffe
   assert.equal(mockDb.entities.UserReservePoints.get(`${user}:${reserveId}`)?.lastBorrowUsd, 0);
   const historyId = `${id}:${burn.transaction.hash}:${burn.logIndex}`;
   assert.equal(mockDb.entities.VTokenBalanceHistoryItem.get(historyId)?.currentDebt, 0n);
+});
+
+test('closing a debt never drives a zero stored debt count below zero', async () => {
+  const { mockDb: seeded, reserveId } = seedActiveMarket();
+  const eventData = createEventDataFactory();
+  const user = ADDRESSES.user;
+  const mint = TestHelpers.VariableDebtToken.Mint.createMockEvent({
+    caller: user,
+    onBehalfOf: user,
+    value: 100n,
+    balanceIncrease: 0n,
+    index: RAY,
+    ...eventData(TIDE_9_BLOCK, TIDE_9_START, ADDRESSES.vTokenA),
+  });
+  let mockDb = await TestHelpers.VariableDebtToken.Mint.processEvent({
+    event: mint,
+    mockDb: seeded,
+  });
+  const opened = mockDb.entities.User.get(user);
+  assert.equal(opened?.borrowedReservesCount, 1);
+  // A stored count that already reads zero must stay zero when the position closes.
+  mockDb = mockDb.entities.User.set({ ...opened!, borrowedReservesCount: 0 });
+  const burn = TestHelpers.VariableDebtToken.Burn.createMockEvent({
+    from: user,
+    target: user,
+    value: 100n,
+    balanceIncrease: 0n,
+    index: RAY,
+    ...eventData(TIDE_9_BLOCK + 1, TIDE_9_START + 1, ADDRESSES.vTokenA),
+  });
+  mockDb = await TestHelpers.VariableDebtToken.Burn.processEvent({ event: burn, mockDb });
+  assert.equal(mockDb.entities.UserReserve.get(`${user}-${reserveId}`)?.scaledDebt, 0n);
+  assert.equal(mockDb.entities.User.get(user)?.borrowedReservesCount, 0);
 });
 
 test('a rounded repayment preserves the debt of other borrowers', async () => {
