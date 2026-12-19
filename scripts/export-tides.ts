@@ -10,9 +10,8 @@
  * Only export from a database synced with `PREFILL_HISTORIC_EPOCHS=false`. A prefilled
  * database's Tide rows are a copy of these files, so exporting from one is circular.
  *
- *   pnpm run export:tides -- --tides 1-8            # write data/tide-1..8.json
- *   pnpm run export:tides -- --tides 1-8 --verify   # compare, write nothing
- *   pnpm run export:tides -- --tides 9 --docker nvl-head-pg
+ *   pnpm run export:tides -- --tides 9-11 --docker nvl-head-pg
+ *   pnpm run export:tides -- --tides 1-11 --verify   # compare, write nothing
  */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -21,7 +20,7 @@ import zlib from 'node:zlib';
 
 import { BIGINT_FIELDS, parseTideDocument } from '../src/helpers/prefill';
 
-/** UserEpochStats column order, mirroring schema.graphql. `user_id` is derived from `id`. */
+/** UserEpochStats column order, mirroring schema.graphql. */
 export const STAT_FIELDS = [
   'id',
   'user_id',
@@ -143,7 +142,13 @@ export function rowsToObjects(rows: string[][], columns: readonly string[]): Row
  * Serializes one tide. BigInt fields become quoted strings; Int fields stay numbers; `isActive`
  * stays a boolean. Nothing is parsed into a JS number on the way, so nothing can round.
  */
-export function encodeDocument(tide: number, epoch: Row, stats: Row[], exportedAt: string): string {
+export function encodeDocument(
+  tide: number,
+  epoch: Row,
+  stats: Row[],
+  exportedAt: string,
+  nextTideStartTime?: number
+): string {
   const value = (field: string, raw: string): string => {
     if (raw === '') return 'null';
     if (field === 'isActive') return raw === 't' || raw === 'true' ? 'true' : 'false';
@@ -157,6 +162,7 @@ export function encodeDocument(tide: number, epoch: Row, stats: Row[], exportedA
   return [
     '{',
     `  "tide": ${tide},`,
+    ...(nextTideStartTime === undefined ? [] : [`  "nextTideStartTime": ${nextTideStartTime},`]),
     `  "epoch": ${obj(EPOCH_FIELDS, epoch, '  ')},`,
     `  "fields": ${JSON.stringify(STAT_FIELDS)},`,
     `  "totalEntries": ${stats.length},`,
@@ -212,6 +218,36 @@ export function diffRows(
   return out;
 }
 
+/** Validate the entire selection before opening the database or writing any files. */
+export function tideRange(argv: readonly string[]): [number, number] {
+  const flags = argv.filter(arg => arg === '--tides' || arg.startsWith('--tides='));
+  if (flags.length === 0) {
+    if (argv.includes('--verify')) return [1, 11];
+    throw new Error('Specify the settled Tides to export with --tides');
+  }
+  if (flags.length > 1) throw new Error('Specify --tides once');
+  const spec = flags[0] === '--tides' ? argv[argv.indexOf('--tides') + 1] : flags[0].slice(8);
+  const match = /^([1-9]\d*)(?:-([1-9]\d*))?$/.exec(spec ?? '');
+  const first = Number(match?.[1]);
+  const last = Number(match?.[2] ?? first);
+  if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || last < first) {
+    throw new Error('Invalid --tides selection. Expected a positive Tide or ascending range such as 9-11');
+  }
+  return [first, last];
+}
+
+/**
+ * The operand after `flag`, or undefined when the flag is absent. A flag without an operand
+ * is an error: treating it as absent would silently fall back to another database or to data/.
+ */
+export function optionValue(argv: readonly string[], flag: string): string | undefined {
+  const i = argv.indexOf(flag);
+  if (i < 0) return undefined;
+  const value = argv[i + 1];
+  if (value === undefined || value.startsWith('--')) throw new Error(`${flag} needs a value`);
+  return value;
+}
+
 /* c8 ignore start -- I/O and CLI wiring; the pure functions above carry the tests. */
 
 function psql(sql: string, container?: string): string {
@@ -235,25 +271,17 @@ function psql(sql: string, container?: string): string {
   });
 }
 
-function parseTideRange(spec: string): number[] {
-  const [a, b] = spec.split('-').map(Number);
-  return Number.isFinite(b) ? Array.from({ length: b - a + 1 }, (_, i) => a + i) : [a];
-}
-
 function main(): void {
   const argv = process.argv.slice(2);
-  const at = (flag: string): string | undefined => {
-    const i = argv.indexOf(flag);
-    return i >= 0 ? argv[i + 1] : undefined;
-  };
-  const tides = parseTideRange(at('--tides') ?? '1-8');
+  const at = (flag: string): string | undefined => optionValue(argv, flag);
   const container = at('--docker');
   const verify = argv.includes('--verify');
+  const [first, last] = tideRange(argv);
   const dir = at('--out') ?? path.resolve(process.cwd(), 'data');
   const stamp = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
 
   let failures = 0;
-  for (const tide of tides) {
+  for (let tide = first; tide <= last; tide++) {
     const epochRows = rowsToObjects(
       parseCsv(
         psql(buildCopySql('LeaderboardEpoch', EPOCH_FIELDS, `"epochNumber" = ${tide}`), container)
@@ -261,14 +289,27 @@ function main(): void {
       EPOCH_FIELDS
     );
     if (!epochRows.length) throw new Error(`tide ${tide}: no LeaderboardEpoch row`);
+    const epoch = epochRows[0];
+    if (!epoch.endTime || !epoch.endBlock || epoch.isActive === 'true') {
+      throw new Error(`tide ${tide}: not settled`);
+    }
 
-    const statCols = STAT_FIELDS.filter(f => f !== 'user_id');
+    // Keep the cutoff in the small Tide file so the indexer can defer reading the
+    // cumulative snapshot until the first event of the live Tide.
+    const nextStart = Number(
+      psql(
+        `select coalesce(nullif("startTime", 0), "scheduledStartTime")
+         from "LeaderboardEpoch" where "epochNumber" = ${tide + 1}`,
+        container
+      ).trim()
+    );
+
     const stats = rowsToObjects(
       parseCsv(
-        psql(buildCopySql('UserEpochStats', statCols, `"epochNumber" = ${tide}`), container)
+        psql(buildCopySql('UserEpochStats', STAT_FIELDS, `"epochNumber" = ${tide}`), container)
       ),
-      statCols
-    ).map(r => ({ ...r, user_id: r.id.split(':')[0] }));
+      STAT_FIELDS
+    );
 
     const file = path.join(dir, `tide-${tide}.json`);
     if (verify) {
@@ -287,13 +328,13 @@ function main(): void {
       // MUST use the lossless reader. `JSON.parse` turns the file's bare integer literals
       // into doubles, which reports spurious differences for every value above 2^53 -- the
       // precise defect this exporter exists to prevent.
-      const stored = parseTideDocument(text) as unknown as {
-        epoch: Record<string, unknown>;
-        userEpochStats: Row[];
-      };
+      const stored = parseTideDocument(text, tide);
       // The epoch record is load-bearing (prefill writes it and reads its endTime as the
       // coverage bound), so verify covers it field for field, not only the stats rows.
       const diffs = [
+        ...(stored.nextTideStartTime !== undefined && stored.nextTideStartTime !== nextStart
+          ? [`nextTideStartTime: db=${nextStart} file=${stored.nextTideStartTime}`]
+          : []),
         ...diffRows(
           [normalizeEpochRow(epochRows[0])],
           [normalizeEpochRow(stored.epoch)],
@@ -317,7 +358,10 @@ function main(): void {
       }
     } else {
       // Gzipped for the same reason as the snapshot: these ship through git history.
-      const json = encodeDocument(tide, epochRows[0], stats, stamp);
+      if (!Number.isSafeInteger(nextStart) || nextStart < Number(epoch.endTime)) {
+        throw new Error(`tide ${tide}: missing or invalid start of the next Tide`);
+      }
+      const json = encodeDocument(tide, epoch, stats, stamp, nextStart);
       fs.writeFileSync(`${file}.gz`, zlib.gzipSync(Buffer.from(json, 'utf8'), { level: 9 }));
       if (fs.existsSync(file)) fs.rmSync(file);
       console.log(`tide ${tide}: ${stats.length} rows -> ${file}.gz`);

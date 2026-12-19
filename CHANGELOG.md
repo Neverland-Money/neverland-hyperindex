@@ -8,6 +8,62 @@ Newest first.
 
 ## Unreleased
 
+### Treasury balances and rounding on withdrawals and repayments
+
+Pool fee mints now credit the treasury's aToken position and balance history. They add
+no underlying liquidity and award no supply points. `Pool.MintedToTreasury` continues
+to book protocol revenue once. Closing withdrawals and repayments now stop at zero
+when the reconstructed debit exceeds the indexed position by a few scaled units.
+Withdrawals and repayments smaller than accrued interest emit `Mint`. The indexer
+now records the underlying debit for these events. It pairs each aToken debit with
+the pool action in the same transaction. Only `Pool.Withdraw` creates a redemption
+and counts toward withdrawal points. Repaying with aTokens and liquidating collateral
+no longer count as withdrawals. `RedeemUnderlying.to_id` and `ReserveTx.counterparty`
+identify the receiver from the pool event. Gateway withdrawals retain the original
+owner in `user_id`.
+
+The daily repayment bonus now uses the amount in `Pool.Repay` and credits the
+borrower, including when someone else pays. Liquidations reduce debt without
+counting toward this bonus.
+
+For lending core 1.1.0, the indexer reconstructs the rounded balance after each
+mint or burn before converting it to scaled units. A full repayment closes the
+reserve and a genuine one-unit loan stays open. Transfers now derive each
+holder's balance from their remaining shares. Sending the last share clears the
+deposit checkpoint even when the transfers rounded separately.
+
+Self-transfers and zero-value transfers leave balances unchanged. Interest-only
+mints still refresh the balance but no longer enroll a fee-only treasury. A real
+transfer or loan registers its reserve even before leaderboard scoring begins.
+
+**Data impact.** Include a fresh index in the [next blue/green deployment](DEPLOYMENT.md#treasury-balances).
+The new `UserReserve.scaledTreasuryFees` field tracks the part of the full balance
+excluded from scoring. Withdrawals and outgoing transfers consume fees first.
+Ordinary deposits continue to earn points for eligible accounts.
+`PendingGatewayWithdrawal.scaledAmount` records the shares the owner sent to
+the gateway so the withdrawal debits the owner by that exact amount.
+
+### Freeze settled Tides through Tide 11
+
+Prefill keeps the existing Tide 1–8 files and adds the finalized indexer rows for
+Tides 9–11. The snapshot at block **125,039,690** includes the final settlements
+between Tides 11 and 12. It pairs the historical scoring state with corrected
+lending balances and open debt counts. The loader restores those fields directly.
+From Tide 9 onward, loading and verification require the next Tide's start time.
+The loader also checks that the snapshot belongs to the last frozen Tide.
+The export and verification commands reject empty, malformed and reversed ranges.
+The snapshot export refuses any boundary except the last block before the next Tide.
+
+The local replay at `82f6f2d` matched all 6,403 finalized rows for Tides 9–11
+on the public index. Recomputing those Tides with the lending changes would
+have changed 1,264 scores. At block 125,055,000 the prefilled replay preserved
+all 34,806 frozen rows. Its 1,587 Tide 12 rows matched the corrected replay.
+
+**Data impact.** Tide 12 starts with zero epoch points and accrues under the
+corrected handlers. Its ranks can change. Published draws remain in
+`neverland-tide-draw`. See the [draw comparison](DEPLOYMENT.md#check-drawn-tides-before-switching-traffic)
+for existing differences between those draws and the active index.
+
 ### Schema: stable-rate borrowing removed entirely
 
 Stable-rate borrowing is disabled across this market: all 18 deployed sTokens have never

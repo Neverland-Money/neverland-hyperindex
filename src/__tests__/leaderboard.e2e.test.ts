@@ -16,7 +16,7 @@ import {
 import { LP_GROWTH_Q128 } from '../helpers/lpGrowthMath';
 import { calculateLinearInterest, rayMul, toDecimal } from '../helpers/math';
 import { getSqrtRatioAtTick } from '../helpers/uniswapV3';
-import { TestHelpers, type MockDb, type EntityRow } from './v3-test-helpers';
+import { processCashWithdrawal, TestHelpers, type MockDb, type EntityRow } from './v3-test-helpers';
 
 const DAY = 86400;
 const RAY = 10n ** 27n;
@@ -709,6 +709,20 @@ test('repay and withdraw bonuses only apply during active epochs', async () => {
     ...eventData(repayBlock, repayTs, ADDRESSES.vToken),
   });
   mockDb = await TestHelpers.VariableDebtToken.Burn.processEvent({ event: repayEvent, mockDb });
+  const repayment = TestHelpers.Pool.Repay.createMockEvent({
+    reserve: ADDRESSES.asset,
+    user: ADDRESSES.user,
+    repayer: ADDRESSES.user,
+    amount: repayEvent.params.value,
+    useATokens: false,
+    mockEventData: {
+      srcAddress: ADDRESSES.pool,
+      block: repayEvent.block,
+      transaction: repayEvent.transaction,
+      logIndex: repayEvent.logIndex + 1,
+    },
+  });
+  mockDb = await TestHelpers.Pool.Repay.processEvent({ event: repayment, mockDb });
 
   const withdrawEvent = TestHelpers.AToken.Burn.createMockEvent({
     from: ADDRESSES.user,
@@ -718,7 +732,7 @@ test('repay and withdraw bonuses only apply during active epochs', async () => {
     index: RAY,
     ...eventData(withdrawBlock, withdrawTs, ADDRESSES.aToken),
   });
-  mockDb = await TestHelpers.AToken.Burn.processEvent({ event: withdrawEvent, mockDb });
+  mockDb = await processCashWithdrawal(mockDb, withdrawEvent, ADDRESSES.pool, ADDRESSES.asset);
 
   const activeStats = mockDb.entities.UserEpochStats.get(`${ADDRESSES.user}:1`);
   assert.ok(activeStats);
@@ -751,6 +765,17 @@ test('repay and withdraw bonuses only apply during active epochs', async () => {
     ...eventData(gapBlock, gapTs, ADDRESSES.vToken),
   });
   mockDb = await TestHelpers.VariableDebtToken.Burn.processEvent({ event: gapRepay, mockDb });
+  const gapPayment = TestHelpers.Pool.Repay.createMockEvent({
+    ...repayment.params,
+    amount: gapRepay.params.value,
+    mockEventData: {
+      srcAddress: ADDRESSES.pool,
+      block: gapRepay.block,
+      transaction: gapRepay.transaction,
+      logIndex: gapRepay.logIndex + 1,
+    },
+  });
+  mockDb = await TestHelpers.Pool.Repay.processEvent({ event: gapPayment, mockDb });
 
   const gapWithdraw = TestHelpers.AToken.Burn.createMockEvent({
     from: ADDRESSES.user,
@@ -760,7 +785,7 @@ test('repay and withdraw bonuses only apply during active epochs', async () => {
     index: RAY,
     ...eventData(gapBlock + 1, gapTs + 1, ADDRESSES.aToken),
   });
-  mockDb = await TestHelpers.AToken.Burn.processEvent({ event: gapWithdraw, mockDb });
+  mockDb = await processCashWithdrawal(mockDb, gapWithdraw, ADDRESSES.pool, ADDRESSES.asset);
 
   const gapStats = mockDb.entities.UserEpochStats.get(`${ADDRESSES.user}:1`);
   assert.ok(gapStats);
@@ -983,6 +1008,7 @@ test('lending actions settle supply and borrow reserves during cooldown', async 
     user_id: ADDRESSES.user,
     reserve_id: reserveTwoId,
     scaledATokenBalance: 0n,
+    scaledTreasuryFees: 0n,
     currentATokenBalance: 0n,
     scaledDebt: 500n * UNIT,
     currentDebt: 500n * UNIT,

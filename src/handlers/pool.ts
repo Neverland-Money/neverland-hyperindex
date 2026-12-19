@@ -13,8 +13,13 @@ import {
   getReserveNormalizedVariableDebt,
   addReserveToUserList,
   getOrCreateProtocolStats,
+  getOrCreateUserDailyActivity,
+  awardDailyRepayPoints,
+  awardDailyWithdrawPoints,
+  pendingATokenDebitId,
 } from './shared';
-import { calculateGrowth } from '../helpers/math';
+import { calculateGrowth, toDecimal } from '../helpers/math';
+import { getCurrentDay } from '../helpers/points';
 import { getHistoryEntityId } from '../helpers/entityHelpers';
 import { updateReserveUsdValues } from '../helpers/protocolAggregation';
 import { normalizeAddress, FLASH_LOAN_PREMIUM_TO_TREASURY_BLOCK } from '../helpers/constants';
@@ -48,6 +53,7 @@ async function getOrCreateUserReserveForCollateralToggle(
     user_id: userId,
     reserve_id: reserveId,
     scaledATokenBalance: 0n,
+    scaledTreasuryFees: 0n,
     currentATokenBalance: 0n,
     scaledDebt: 0n,
     currentDebt: 0n,
@@ -301,18 +307,94 @@ Pool.Supply.handler(async ({ event, context }) => {
   /* c8 ignore end */
 });
 
-Pool.Withdraw.handler(async ({ event, context }) => {
-  await recordProtocolTransaction(
-    context,
-    event.transaction.hash,
-    Number(event.block.timestamp),
-    BigInt(event.block.number)
-  );
+async function takeATokenDebit(
+  context: handlerContext,
+  txHash: string,
+  holder: string,
+  reserveId: string
+) {
+  const id = pendingATokenDebitId(txHash, holder, reserveId);
+  const debit = await context.PendingATokenDebit.get(id);
+  if (debit) context.PendingATokenDebit.deleteUnsafe(id);
+  return debit;
+}
 
-  // We intentionally avoid creating RedeemUnderlying here because:
-  // - event.params.user can be the caller, not the actual aToken holder.
-  // - gateway withdrawals emit the gateway as user.
-  // The AToken.Burn handler creates RedeemUnderlying with the correct owner.
+Pool.Withdraw.handler(async ({ event, context }) => {
+  const txHash = event.transaction.hash;
+  const timestamp = Number(event.block.timestamp);
+  const blockNumber = BigInt(event.block.number);
+  await recordProtocolTransaction(context, txHash, timestamp, blockNumber);
+
+  const poolId = await resolvePoolId(context, event.srcAddress);
+  const asset = normalizeAddress(event.params.reserve);
+  const reserveId = `${asset}-${poolId}`;
+  const debit = await takeATokenDebit(context, txHash, event.params.user, reserveId);
+  if (!debit) return;
+
+  // Keep the token log's identity and owner, including through a gateway.
+  // Only the Pool confirms that cash left and supplies the exact amount and receiver.
+  const user = debit.actualUser;
+  const receiver = normalizeAddress(event.params.to);
+  const userReserveId = `${user}-${reserveId}`;
+  const id = `${txHash}:${debit.logIndex}:${userReserveId}`;
+  const amount = event.params.amount;
+  const assetPriceUSD = await getAssetPriceUSD(context, asset, timestamp);
+  context.RedeemUnderlying.set({
+    id,
+    txHash,
+    action: 'RedeemUnderlying',
+    pool_id: poolId,
+    user_id: user,
+    to_id: receiver,
+    reserve_id: reserveId,
+    userReserve_id: userReserveId,
+    amount,
+    timestamp,
+    assetPriceUSD,
+  });
+  context.ReserveTx.set({
+    id,
+    txHash,
+    kind: 'RedeemUnderlying',
+    reserve: reserveId,
+    user,
+    counterparty: receiver,
+    onBehalfOf: undefined,
+    amount,
+    timestamp,
+    blockNumber: Number(blockNumber),
+    logIndex: debit.logIndex,
+  });
+
+  const historyId = getHistoryEntityId(txHash, debit.logIndex);
+  const history = await context.ReserveParamsHistoryItem.get(historyId);
+  if (history) {
+    context.ReserveParamsHistoryItem.set({
+      ...history,
+      lifetimeWithdrawals: history.lifetimeWithdrawals + amount,
+    });
+  }
+  const reserve = await context.Reserve.get(reserveId);
+  if (!reserve) return;
+  context.Reserve.set({ ...reserve, lifetimeWithdrawals: reserve.lifetimeWithdrawals + amount });
+
+  const eligible = debit.eligibleAmount ?? amount;
+  if (eligible === 0n) return;
+  const amountForPoints = eligible < amount ? eligible : amount;
+  const activity = await getOrCreateUserDailyActivity(
+    context,
+    user,
+    getCurrentDay(timestamp),
+    timestamp
+  );
+  context.UserDailyActivity.set({
+    ...activity,
+    dailyWithdrawUsdHighwater:
+      activity.dailyWithdrawUsdHighwater +
+      toDecimal(amountForPoints, reserve.decimals) * assetPriceUSD,
+    updatedAt: timestamp,
+  });
+  await awardDailyWithdrawPoints(context, user, timestamp, blockNumber);
 });
 
 Pool.Borrow.handler(async ({ event, context }) => {
@@ -405,6 +487,10 @@ Pool.Repay.handler(async ({ event, context }) => {
   const userId = normalizeAddress(event.params.user);
   const userReserveId = `${userId}-${reserveId}`;
 
+  if (event.params.useATokens) {
+    await takeATokenDebit(context, event.transaction.hash, event.params.repayer, reserveId);
+  }
+
   await getOrCreateUser(context, userId);
   await getOrCreateUser(context, normalizeAddress(event.params.repayer));
 
@@ -444,11 +530,31 @@ Pool.Repay.handler(async ({ event, context }) => {
     logIndex: Number(event.logIndex),
   });
 
+  // A debt token debit also occurs on liquidation. Only the pool confirms
+  // repayment and its exact amount, including repayments on behalf of others.
+  const timestamp = Number(event.block.timestamp);
+  const reserve = await context.Reserve.get(reserveId);
+  if (reserve) {
+    const activity = await getOrCreateUserDailyActivity(
+      context,
+      userId,
+      getCurrentDay(timestamp),
+      timestamp
+    );
+    context.UserDailyActivity.set({
+      ...activity,
+      dailyRepayUsdHighwater:
+        activity.dailyRepayUsdHighwater +
+        toDecimal(event.params.amount, reserve.decimals) * assetPriceUSD,
+      updatedAt: timestamp,
+    });
+    await awardDailyRepayPoints(context, userId, timestamp, BigInt(event.block.number));
+  }
+
   const vaultAddress = normalizeAddress(event.params.repayer);
   const vault = await context.UserVaultEntity.get(vaultAddress);
   if (!vault || vault.owner !== userId) return;
 
-  const timestamp = Number(event.block.timestamp);
   context.LoanSelfRepayment.set({
     id,
     vault: vaultAddress,
@@ -598,6 +704,10 @@ Pool.LiquidationCall.handler(async ({ event, context }) => {
     const collateralReserveId = `${collateralAsset}-${poolId}`;
     const debtReserveId = `${debtAsset}-${poolId}`;
     const userId = normalizeAddress(event.params.user);
+
+    if (!event.params.receiveAToken) {
+      await takeATokenDebit(context, event.transaction.hash, userId, collateralReserveId);
+    }
 
     const collateralReserve = await context.Reserve.get(collateralReserveId);
     if (collateralReserve) {

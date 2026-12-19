@@ -27,6 +27,7 @@ import {
   SHMON_ADDRESS,
   ZERO_ADDRESS,
   normalizeAddress,
+  usesDirectionalRounding,
   toScaledPoints,
   EPOCH_1_START_TIME_OVERRIDE,
   EPOCH_1_END_TIME_OVERRIDE,
@@ -44,6 +45,7 @@ import {
   RAY,
   calculateCompoundedInterest,
   calculateLinearInterest,
+  tokenBalance,
   pow10,
   rayMul,
   toDecimal,
@@ -60,6 +62,7 @@ import type {
   LeaderboardEpoch,
   LeaderboardState,
   PriceOracleAsset,
+  UserReserve,
   handlerContext,
 } from '../../generated';
 
@@ -1069,6 +1072,10 @@ export async function updateUserTokenList(
     tokenIds,
     lastUpdate: timestamp,
   });
+}
+
+export function pendingATokenDebitId(txHash: string, holder: string, reserveId: string): string {
+  return `${txHash}:${normalizeAddress(holder)}-${reserveId}`;
 }
 
 export async function addReserveToUserList(
@@ -2599,7 +2606,8 @@ export function getCurrentBalancesFromScaled(
     currentDebt: bigint;
   },
   timestamp: number,
-  indexOverride?: IndexOverride
+  indexOverride?: IndexOverride,
+  directional = false
 ): { supply: bigint; debt: bigint } {
   if (timestamp < reserve.lastUpdateTimestamp && !indexOverride) {
     return {
@@ -2615,12 +2623,16 @@ export function getCurrentBalancesFromScaled(
 
   const supply =
     userReserve.scaledATokenBalance > 0n && liquidityIndex > 0n
-      ? rayMul(userReserve.scaledATokenBalance, liquidityIndex)
+      ? tokenBalance(
+          userReserve.scaledATokenBalance,
+          liquidityIndex,
+          directional ? 'floor' : 'half-up'
+        )
       : userReserve.currentATokenBalance;
 
   const debt =
     userReserve.scaledDebt > 0n && variableBorrowIndex > 0n
-      ? rayMul(userReserve.scaledDebt, variableBorrowIndex)
+      ? tokenBalance(userReserve.scaledDebt, variableBorrowIndex, directional ? 'ceil' : 'half-up')
       : userReserve.currentDebt;
 
   return { supply, debt };
@@ -2700,12 +2712,21 @@ type AccrueOptions = {
   combinedMultiplierBps?: bigint;
 };
 
+// Keep full balances in the API. Between balance changes, fees and deposits
+// grow at the same index, so their scaled shares apply to either checkpoint.
+function eligibleDeposit(amount: bigint, position: UserReserve): bigint {
+  const { scaledATokenBalance, scaledTreasuryFees } = position;
+  if (!scaledTreasuryFees) return amount;
+  if (scaledTreasuryFees >= scaledATokenBalance) return 0n;
+  return (amount * (scaledATokenBalance - scaledTreasuryFees)) / scaledATokenBalance;
+}
+
 export async function accruePointsForUserReserve(
   context: handlerContext,
   userId: string,
   reserveId: string,
   timestamp: number,
-  blockNumber?: bigint,
+  blockNumber: bigint,
   options?: AccrueOptions
 ): Promise<void> {
   const normalizedUserId = normalizeAddress(userId);
@@ -2761,7 +2782,8 @@ export async function accruePointsForUserReserve(
     reserve,
     userReserve,
     balanceTimestamp,
-    indexOverride
+    indexOverride,
+    usesDirectionalRounding(reserve.pool_id, Number(blockNumber))
   );
 
   await ensureAssetPrice(context, reserve.underlyingAsset, timestamp);
@@ -2869,9 +2891,10 @@ export async function accruePointsForUserReserve(
     return BigInt(Math.floor(tokens * scale));
   };
 
-  const depositTokensScaledForAccrual = useEpochBaseline
-    ? currentSupplyBI
-    : toScaledTokens(urp.lastDepositTokens, reserve.decimals);
+  const depositTokensScaledForAccrual = eligibleDeposit(
+    useEpochBaseline ? currentSupplyBI : toScaledTokens(urp.lastDepositTokens, reserve.decimals),
+    userReserve
+  );
   const borrowTokensScaledForAccrual = useEpochBaseline
     ? currentBorrowBI
     : toScaledTokens(urp.lastBorrowTokens, reserve.decimals);
@@ -3167,7 +3190,8 @@ export async function settlePointsForUser(
         reserve,
         userReserve,
         balanceTimestamp,
-        indexOverride
+        indexOverride,
+        usesDirectionalRounding(reserve.pool_id, Number(blockNumber))
       );
 
       const hasSupply = currentSupplyBI > 0n;
@@ -3196,7 +3220,10 @@ export async function settlePointsForUser(
       if (!priceOracleAsset || priceOracleAsset.priceInEth === 0n) continue;
 
       const priceUsd = Number(priceOracleAsset.priceInEth) / E8_DIVISOR;
-      const supplyTokens = toDecimal(currentSupplyBI, reserve.decimals);
+      const supplyTokens = toDecimal(
+        eligibleDeposit(currentSupplyBI, userReserve),
+        reserve.decimals
+      );
       const borrowTokens = toDecimal(currentDebtBI, reserve.decimals);
       totalSupplyUsd += supplyTokens * priceUsd;
       totalBorrowUsd += borrowTokens * priceUsd;

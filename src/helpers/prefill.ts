@@ -1,16 +1,12 @@
 /**
- * Prefill of settled historic Tides from `data/tide-<n>.json`.
+ * Prefill of settled historic Tides from `data/tide-<n>.json.gz`.
  *
- * Tides 1-8 are settled and paid. Recomputing them is both wasteful and wrong: every
- * correctness fix since they were scored moves the numbers away from what was distributed
- * (see CHANGELOG.md). When `PREFILL_HISTORIC_EPOCHS` is on, whichever tide files exist are
- * written verbatim and the leaderboard does no settlement at all for the span they cover.
+ * The Tide files preserve the finalized indexer scores. Published draw rankings live in
+ * neverland-tide-draw. With PREFILL_HISTORIC_EPOCHS enabled the leaderboard skips settlement
+ * for the full span, including the gap before the next Tide opens.
  *
- * Discovery is the file listing -- no separate config. Drop a tide file in, it is prefilled;
- * remove the LAST one, and that tide is indexed normally again. Only trailing tides can be
- * removed: the covered span is a single timestamp bound, so a set with a gap, or one that does
- * not start at Tide 1, would silence the missing tide without ever writing it. Such a set is
- * refused at load.
+ * Ship a contiguous set from Tide 1 and its matching cumulative snapshot together.
+ * A gap would silently suppress settlement for a missing Tide, so the loader refuses it.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -78,6 +74,7 @@ function assertFixtureDirUnderTest(dir: string): void {
 
 type PrefilledTide = {
   tide: number;
+  nextTideStartTime?: number;
   epoch: Record<string, unknown>;
   userEpochStats: Record<string, unknown>[];
 };
@@ -126,8 +123,29 @@ const BIGINT_LITERAL = new RegExp(
   'g'
 );
 
-export function parseTideDocument(text: string): PrefilledTide {
-  return JSON.parse(text.replace(BIGINT_LITERAL, '$1"$2"')) as PrefilledTide;
+// Only the original eight files predate the explicit handoff timestamp.
+const LAST_LEGACY_TIDE = 8;
+
+export function parseTideDocument(text: string, expectedTide?: number): PrefilledTide {
+  const doc = JSON.parse(text.replace(BIGINT_LITERAL, '$1"$2"')) as PrefilledTide;
+  if (expectedTide !== undefined && doc.tide !== expectedTide) {
+    throw new Error(`prefill: expected Tide ${expectedTide}, found ${doc.tide}`);
+  }
+  if (!Array.isArray(doc.userEpochStats)) {
+    throw new Error(`prefill: missing user stats for Tide ${doc.tide}`);
+  }
+  const start = doc.nextTideStartTime;
+  if (start === undefined) {
+    if (doc.tide > LAST_LEGACY_TIDE) {
+      throw new Error(`prefill: missing next Tide start after Tide ${doc.tide}`);
+    }
+  } else {
+    const end = Number(doc.epoch.endTime);
+    if (!Number.isSafeInteger(end) || end <= 0 || !Number.isSafeInteger(start) || start < end) {
+      throw new Error(`prefill: invalid next Tide start after Tide ${doc.tide}`);
+    }
+  }
+  return doc;
 }
 
 function revive(row: Record<string, unknown>): Record<string, unknown> {
@@ -188,9 +206,9 @@ export function loadPrefilledTides(): PrefilledTide[] {
     .map(file => {
       const text = readArtifact(file);
       if (text === null) throw new Error(`prefill: unreadable tide file ${file}`);
-      return parseTideDocument(text);
+      const tide = Number(path.basename(file, '.json').slice('tide-'.length));
+      return parseTideDocument(text, tide);
     })
-    .filter(doc => typeof doc.tide === 'number' && Array.isArray(doc.userEpochStats))
     .sort((left, right) => left.tide - right.tide);
   // The bound below is max(tide) + 1's start: every tide under it is suppressed whether or not
   // its file exists. A gap, a duplicate, or a set not starting at 1 would therefore leave a tide
@@ -212,7 +230,14 @@ export function resetPrefillCache(): void {
   snapshotCache = undefined;
 }
 
-type SnapshotColumnType = 'bigint' | 'int' | 'float' | 'text' | 'bool' | 'textArray';
+type SnapshotColumnType =
+  | 'bigint'
+  | 'int'
+  | 'float'
+  | 'text'
+  | 'bool'
+  | 'textArray'
+  | 'bigintArray';
 
 type SnapshotColumn = { readonly name: string; readonly type: SnapshotColumnType };
 
@@ -276,8 +301,10 @@ export function prefilledBeforeTimestamp(): number {
   const tides = loadPrefilledTides();
   if (tides.length === 0) return 0;
 
-  const lastTide = Math.max(...tides.map(doc => doc.tide));
-  const nextStart = EPOCH_DATES_OVERRIDES[String(lastTide + 1)]?.startTime;
+  const last = tides[tides.length - 1];
+  // The original files through Tide 8 predate nextTideStartTime.
+  const nextStart =
+    last.nextTideStartTime ?? EPOCH_DATES_OVERRIDES[String(last.tide + 1)]?.startTime;
   if (nextStart) return nextStart;
 
   // No declared start for the next tide: fall back to just past the last known end, which
@@ -332,9 +359,8 @@ export function setUserEpochStats(context: handlerContext, stats: UserEpochStats
  * rows drift as the span replays. Measured that way: LeaderboardTotals `global` came out holding
  * a Tide-1 timestamp (1767562070 / 2271 users) instead of the boundary's (1787889670 / 2033).
  *
- * Writing at the boundary makes the handoff exact by construction: whatever the span produced is
- * overwritten by the image a full recomputation would have arrived at, and the live span starts
- * from there.
+ * The snapshot already contains the lending balances and debt counts at the cutoff.
+ * Restore it verbatim to keep the checkpoint and its accrued points together.
  */
 export async function prefillHistoricEpochsIfNeeded(
   context: handlerContext,
@@ -356,6 +382,30 @@ export async function prefillHistoricEpochsIfNeeded(
 
   if (await isPrefillAlreadyApplied(context, tides)) return;
 
+  const snapshot = loadPrefillSnapshot();
+  const last = tides[tides.length - 1];
+  if (!snapshot && last.nextTideStartTime !== undefined) {
+    throw new Error(`prefill: missing settlement snapshot for Tide ${last.tide}`);
+  }
+  if (snapshot) {
+    if (last.tide > LAST_LEGACY_TIDE && snapshot.lastTide === undefined) {
+      throw new Error(`prefill snapshot: missing lastTide for Tide ${last.tide}`);
+    }
+    if (snapshot.lastTide !== undefined && snapshot.lastTide !== last.tide) {
+      throw new Error(
+        `prefill snapshot: image is for Tide ${snapshot.lastTide} but the last prefilled tide is ${last.tide}`
+      );
+    }
+    // The original Tide 8 image predates the lastTide field. Appending a
+    // finalized Tide file alone would restore stale cumulative state.
+    const endBlock = Number(last.epoch.endBlock);
+    if (!Number.isSafeInteger(snapshot.boundaryBlock) || snapshot.boundaryBlock < endBlock) {
+      throw new Error(
+        `prefill snapshot: boundary block ${snapshot.boundaryBlock} precedes the end of Tide ${last.tide} at block ${endBlock}`
+      );
+    }
+  }
+
   for (const doc of tides) {
     context.LeaderboardEpoch.set(revive(doc.epoch) as never);
     for (const row of doc.userEpochStats) {
@@ -363,7 +413,7 @@ export async function prefillHistoricEpochsIfNeeded(
     }
   }
 
-  writePrefillSnapshot(context, tides);
+  if (snapshot) writePrefillSnapshot(context, snapshot);
 }
 
 /**
@@ -394,6 +444,19 @@ async function isPrefillAlreadyApplied(
   return false;
 }
 
+function reviveSnapshotRow(columns: SnapshotTable['columns'], row: SnapshotTable['rows'][number]) {
+  const entity: Record<string, unknown> = {};
+  columns.forEach((column, index) => {
+    const value = row[index];
+    // Envio reads an absent optional field as undefined. A null would be written through.
+    if (value === null) entity[column.name] = undefined;
+    else if (column.type === 'bigint') entity[column.name] = BigInt(value as string);
+    else if (column.type === 'bigintArray') entity[column.name] = (value as string[]).map(BigInt);
+    else entity[column.name] = value;
+  });
+  return entity;
+}
+
 /**
  * Entities settlement writes that the per-tide files do not carry.
  *
@@ -405,21 +468,9 @@ async function isPrefillAlreadyApplied(
  *
  * The snapshot is a boundary image, not a per-tide slice: the cumulative entities have no epoch
  * column to filter on, so they can only be captured as of the last block of the prefilled span.
- * `data/prefill-snapshot.json` is optional -- absent, prefill restores only the tide files, the
- * behaviour that shipped before this existed.
+ * Legacy Tide files without a cutoff can still be loaded without a snapshot.
  */
-function writePrefillSnapshot(context: handlerContext, tides: readonly PrefilledTide[]): void {
-  const snapshot = loadPrefillSnapshot();
-  if (!snapshot) return;
-  // An end-of-Tide-N image stamped at any other boundary corrupts the cumulative tables, and
-  // the trailing tide file is the one thing an operator is allowed to remove.
-  const lastTide = tides[tides.length - 1].tide;
-  if (snapshot.lastTide !== undefined && snapshot.lastTide !== lastTide) {
-    throw new Error(
-      `prefill snapshot: image is for Tide ${snapshot.lastTide} but the last prefilled tide is ${lastTide}`
-    );
-  }
-
+function writePrefillSnapshot(context: handlerContext, snapshot: PrefillSnapshot): void {
   for (const [table, dump] of Object.entries(snapshot.tables)) {
     const store = (
       context as unknown as Record<string, { set(entity: unknown): void } | undefined>
@@ -430,14 +481,7 @@ function writePrefillSnapshot(context: handlerContext, tides: readonly Prefilled
       throw new Error(`prefill snapshot: no entity store for "${table}"`);
     }
     for (const row of dump.rows) {
-      const entity: Record<string, unknown> = {};
-      dump.columns.forEach((column, index) => {
-        const value = row[index];
-        // Envio reads an absent optional field as undefined; null would be written through.
-        entity[column.name] =
-          value === null ? undefined : column.type === 'bigint' ? BigInt(value as string) : value;
-      });
-      store.set(entity);
+      store.set(reviveSnapshotRow(dump.columns, row));
     }
   }
 }

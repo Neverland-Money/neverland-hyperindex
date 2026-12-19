@@ -1,0 +1,54 @@
+{
+  "$schema": "https://biomejs.dev/schemas/2.6.9/schema.json",
+  "vcs": { "enabled": true, "clientKind": "git", "useIgnoreFile": true },
+  "files": {
+    "includes": [
+      "**/*.ts",
+      "abis/**/*.json",
+      "*.json",
+      "*.yaml",
+      "!!pnpm-lock.yaml",
+      "!!package-lock.json",
+      "!!**/node_modules",
+      "!!**/.pnpm-store",
+      "!!**/.envio",
+      "!!**/generated",
+      "!!**/dist",
+      "!!**/dist-test",
+      "!!**/coverage",
+      "!!**/build"
+    ]
+  },
+  "formatter": {
+    "includes": ["src/**/*.ts", "abis/**/*.json", "*.json", "*.yaml"],
+    "indentStyle": "space",
+    "indentWidth": 2,
+    "lineWidth": 100
+  },
+  "javascript": {
+    "formatter": {
+      "quoteStyle": "single",
+      "trailingCommas": "es5",
+      "arrowParentheses": "asNeeded"
+    }
+  },
+  "linter": {
+    "includes": ["**/*.ts"],
+    "rules": {
+      "preset": "none",
+      "correctness": {
+        "noUnusedImports": "warn",
+        "noUnusedVariables": {
+          "level": "warn",
+          "options": { "ignoreRestSiblings": false, "ignoreUsingDeclarations": false }
+        },
+        "noUnusedFunctionParameters": {
+          "level": "warn",
+          "options": { "ignoreRestSiblings": false }
+        }
+      },
+      "suspicious": { "noExplicitAny": "warn" }
+    }
+  },
+  "assist": { "enabled": false }
+}

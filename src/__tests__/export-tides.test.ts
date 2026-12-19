@@ -8,16 +8,159 @@ import path from 'node:path';
 import { test } from 'node:test';
 
 import {
+  assertBoundaryCoversGap,
+  classify,
+  keepSettledFields,
+} from '../../scripts/export-snapshot';
+import {
   EPOCH_FIELDS,
   STAT_FIELDS,
   buildCopySql,
   diffRows,
   encodeDocument,
   normalizeEpochRow,
+  optionValue,
   parseCsv,
   rowsToObjects,
+  tideRange,
 } from '../../scripts/export-tides';
 import { BIGINT_FIELDS, parseTideDocument } from '../helpers/prefill';
+
+test('Tide selection is explicit for exports and inclusive for verification', () => {
+  assert.deepEqual(tideRange(['--verify']), [1, 11]);
+  assert.deepEqual(tideRange(['--tides', '9']), [9, 9]);
+  assert.deepEqual(tideRange(['--verify', '--tides=11-11']), [11, 11]);
+  assert.deepEqual(tideRange(['--verify', '--', '--tides', '1-11']), [1, 11]);
+  assert.throws(() => tideRange([]), /Specify the settled Tides/);
+  for (const spec of ['11-9', '9-bad', '0', '-1', '9-', '1-2-3', '', '1.5', '1-9007199254740992']) {
+    assert.throws(() => tideRange(['--verify', '--tides', spec]), /Invalid --tides/);
+  }
+  assert.throws(() => tideRange(['--verify', '--tides']), /Invalid --tides/);
+  assert.throws(() => tideRange(['--verify', '--tides=11-9']), /Invalid --tides/);
+  assert.throws(() => tideRange(['--tides=9', '--tides', '10']), /once/);
+});
+
+test('an export option given without a value is refused instead of read as absent', () => {
+  assert.equal(optionValue(['--docker', 'scores', '--out', '/tmp/x'], '--out'), '/tmp/x');
+  assert.equal(optionValue(['--', '--lending-docker', 'lending'], '--lending-docker'), 'lending');
+  assert.equal(optionValue(['--docker', 'scores'], '--lending-docker'), undefined);
+  assert.throws(
+    () => optionValue(['--docker', 'scores', '--lending-docker'], '--lending-docker'),
+    /--lending-docker needs a value/
+  );
+  assert.throws(() => optionValue(['--out', '--docker', 'scores'], '--out'), /--out needs a value/);
+});
+
+test('the verifier checks the expected Tide and cutoff even with matching score rows', () => {
+  const epoch = { id: '11', epochNumber: '11', endTime: '1795532400' };
+  const rows = [{ id: 'u:11', epochNumber: '11' }];
+  const missing = encodeDocument(11, epoch, rows, 'test');
+  assert.throws(() => parseTideDocument(missing, 11), /missing next Tide start after Tide 11/);
+  assert.throws(() => parseTideDocument(missing, 8), /expected Tide 8, found 11/);
+  assert.throws(() => parseTideDocument('{"tide":11}', 11), /missing user stats/);
+  const noEnd = encodeDocument(11, { ...epoch, endTime: '' }, rows, 'test', 1795534200);
+  assert.throws(() => parseTideDocument(noEnd, 11), /invalid next Tide start/);
+  const valid = encodeDocument(11, epoch, rows, 'test', 1795534200);
+  assert.equal(parseTideDocument(valid, 11).nextTideStartTime, 1795534200);
+});
+
+test('the snapshot keeps settled points by id and takes the corrected lending checkpoints', () => {
+  const id = { name: 'id', type: classify('text', null) };
+  const tokens = { name: 'lastDepositTokens', type: classify('double precision', null) };
+  const points = { name: 'totalPoints', type: classify('numeric', null) };
+  const corrected = {
+    columns: [id, tokens, points],
+    rows: [
+      ['fee', '0.0195', '12'],
+      ['position', '0', '37'],
+    ],
+  };
+  const settled = {
+    columns: [points, id, tokens],
+    rows: [['9007199254740993', 'position', '-1']],
+  };
+  assert.deepEqual(keepSettledFields(corrected, settled, ['totalPoints'], '0').rows, [
+    ['fee', '0.0195', '0'],
+    ['position', '0', '9007199254740993'],
+  ]);
+  assert.throws(
+    () => keepSettledFields({ ...corrected, rows: [] }, settled, ['totalPoints'], '0'),
+    /missing scored row position/
+  );
+  assert.throws(
+    () => keepSettledFields(corrected, settled, ['unknown'], null),
+    /missing snapshot column unknown/
+  );
+});
+
+test('a missing lending checkpoint keeps its history only for a proven closed position', () => {
+  const columns = [
+    { name: 'id', type: classify('text', null) },
+    { name: 'totalPoints', type: classify('numeric', null) },
+    { name: 'lastUpdateTimestamp', type: classify('integer', null) },
+    ...['lastDepositTokens', 'lastDepositUsd', 'lastBorrowTokens', 'lastBorrowUsd'].map(name => ({
+      name,
+      type: classify('double precision', null),
+    })),
+  ];
+  const corrected = { columns, rows: [] };
+  const settled = {
+    columns,
+    rows: [['u:r', '9007199254740993', '2000', '1e-6', '2e-6', '3e-6', '4e-6']],
+  };
+  const restore = (closed: string[]) =>
+    keepSettledFields(corrected, settled, ['totalPoints'], '0', new Set(closed));
+  assert.throws(() => restore(['other:r']), /missing a checkpoint for u:r/);
+  assert.deepEqual(restore(['u:r']).rows, [
+    ['u:r', '9007199254740993', '2000', '0', '0', '0', '0'],
+  ]);
+});
+
+test('corrected user debt counts retain the original points relationship', () => {
+  const columns = [
+    { name: 'id', type: classify('text', null) },
+    { name: 'points_id', type: classify('text', null) },
+    { name: 'borrowedReservesCount', type: classify('integer', null) },
+  ];
+  const corrected = {
+    columns,
+    rows: [
+      ['u', null, '0'],
+      ['new', 'new', '1'],
+    ],
+  };
+  const settled = {
+    columns,
+    rows: [
+      ['u', 'u', '1'],
+      ['unused', null, '0'],
+    ],
+  };
+  assert.deepEqual(keepSettledFields(corrected, settled, ['points_id'], null).rows, [
+    ['u', 'u', '0'],
+    ['new', null, '1'],
+  ]);
+});
+
+test('the snapshot boundary must be the last block before the next Tide opens', () => {
+  const start = 1795534200;
+  assert.doesNotThrow(() => assertBoundaryCoversGap(125039690, start - 1, start, start));
+  assert.doesNotThrow(() => assertBoundaryCoversGap(125039690, start - 1, start + 1, start));
+  // An earlier block in the gap leaves later gap changes for the restore to undo.
+  assert.throws(
+    () => assertBoundaryCoversGap(125039689, start - 1, start - 1, start),
+    /block 125039689 .* is not the last block before the next Tide opens at 1795534200/
+  );
+  assert.throws(
+    () => assertBoundaryCoversGap(125030000, start - 3600, start - 3600, start),
+    /not the last block/
+  );
+  // A boundary at the start already carries an event of the next Tide.
+  assert.throws(
+    () => assertBoundaryCoversGap(125039691, start, start, start),
+    /not the last block/
+  );
+});
 
 test('every column is cast to text so numeric never becomes a float', () => {
   const sql = buildCopySql('UserEpochStats', ['id', 'totalPoints'], '"epochNumber" = 8');

@@ -197,7 +197,7 @@ async function getOrInitScoreBucket(
 async function syncGlobalScoreBucket(
   context: handlerContext,
   epochNumber: bigint,
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  // biome-ignore lint/suspicious/noExplicitAny: This helper copies the existing epoch bucket into the global bucket.
   bucket: any
 ) {
   const globalBucketId = `b:${bucket.index}`;

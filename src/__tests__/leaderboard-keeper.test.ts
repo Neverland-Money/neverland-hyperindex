@@ -190,6 +190,7 @@ function seedUnifiedKeeperFixture(
     user_id: userId,
     reserve_id: reserveId,
     scaledATokenBalance: 1_000_000n,
+    scaledTreasuryFees: 0n,
     currentATokenBalance: 1_000_000n,
     scaledDebt: 0n,
     currentDebt: 0n,

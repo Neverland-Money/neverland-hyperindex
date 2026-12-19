@@ -27,7 +27,7 @@ pnpm run codegen                   # regenerate generated/ after config.yaml or 
 pnpm run dev                       # run local indexer with hot reload
 pnpm run dev:restart               # clear local state and reindex from scratch
 pnpm run type-check                # codegen + tsc --noEmit
-pnpm run format / lint / lint:fix  # prettier / eslint (see eslint.config.js)
+pnpm run format / lint / lint:fix  # Biome (see biome.json)
 ```
 
 Testing (Node's built-in `node:test`; the suite is compiled with `tsc` to `dist-test/` first and runs from there):

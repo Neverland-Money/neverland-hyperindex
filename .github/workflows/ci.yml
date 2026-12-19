@@ -26,10 +26,10 @@ jobs:
       - name: Install deps
         run: pnpm install --frozen-lockfile
 
-      - name: Format check
+      - name: Check formatting with Biome
         run: pnpm run format:check
 
-      - name: Lint
+      - name: Lint with Biome
         run: pnpm run lint
 
       - name: Verify source files

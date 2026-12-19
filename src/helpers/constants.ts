@@ -43,6 +43,15 @@ export const LP_V2_RESUME_CUTOVER_TIMESTAMP = 1783827555;
  */
 export const FLASH_LOAN_PREMIUM_TO_TREASURY_BLOCK = 85624557;
 
+// Lending core 1.1.0 changed the token events to differences of rounded balances.
+// The Pendle AUSD market upgraded first (0xd5884622...454ed0cfa), followed by
+// the main market (0x62ee8a68...52a943efc). Later listings started on 1.1.0
+// and have no token upgrade event.
+export function usesDirectionalRounding(poolId: string, blockNumber: number): boolean {
+  const cutover = poolId === '0xb80397a931fcfda3ac999a3a5639c328dc72a58f' ? 85339000 : 85624557;
+  return blockNumber >= cutover;
+}
+
 /*//////////////////////////////////////////////////////////////
                         EPOCH OVERRIDES
 //////////////////////////////////////////////////////////////*/

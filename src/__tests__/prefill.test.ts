@@ -5,6 +5,8 @@ import path from 'node:path';
 import { test } from 'node:test';
 import zlib from 'node:zlib';
 
+import { classify, encodeSnapshot } from '../../scripts/export-snapshot';
+import { encodeDocument } from '../../scripts/export-tides';
 import {
   TEST_PREFILL_DIR_SENTINEL,
   isPrefillEnabled,
@@ -450,6 +452,116 @@ test('the bound prefers the next tide declared start over the last tide end', as
   });
 });
 
+test('the exported Tide 11 cutoff protects the gap and restores the snapshot as Tide 12 opens', async () => {
+  await withScratchDir(async scratch => {
+    writeTideDocs(
+      scratch,
+      Array.from({ length: 10 }, (_, i) => ({ tide: i + 1, startTime: i * 100 }))
+    );
+    const epoch = {
+      id: '11',
+      epochNumber: '11',
+      endTime: '1795532400',
+      endBlock: '125033757',
+      isActive: 'f',
+    };
+    const tide = encodeDocument(11, epoch, [{ id: 'u:11', epochNumber: '11' }], 'test', 1795534200);
+    fs.writeFileSync(path.join(scratch, 'tide-11.json.gz'), zlib.gzipSync(tide));
+    const tables = {
+      UserPoints: {
+        columns: [
+          { name: 'id', type: classify('text', null) },
+          { name: 'epochsParticipated', type: classify('ARRAY', 'numeric') },
+          { name: 'lifetimeEpochsIncluded', type: classify('ARRAY', 'numeric') },
+        ],
+        rows: [['u', '{9,10,11}', '{}']],
+      },
+    };
+    const snapshot = encodeSnapshot(tables, 125039690, 11, 'test');
+    fs.writeFileSync(path.join(scratch, 'prefill-snapshot.json.gz'), zlib.gzipSync(snapshot));
+    const { context, stats } = recordingContext();
+    const restored: unknown[] = [];
+    Object.assign(context, { UserPoints: { set: (row: unknown) => restored.push(row) } });
+    await withPrefill(scratch, async () => {
+      assert.equal(prefilledBeforeTimestamp(), 1795534200);
+      assert.equal(isPrefilledTimestamp(1795534199), true);
+      await prefillHistoricEpochsIfNeeded(context, 1795534199);
+      assert.equal(stats.size, 0);
+      assert.deepEqual(restored, []);
+      assert.equal(isPrefilledTimestamp(1795534200), false);
+      await prefillHistoricEpochsIfNeeded(context, 1795534200);
+      await prefillHistoricEpochsIfNeeded(context, 1795534201);
+      assert.equal(stats.get('u:11')?.epochNumber, 11n);
+      assert.equal(isPrefilledEpoch(12n), false);
+      assert.deepEqual(restored, [
+        { id: 'u', epochsParticipated: [9n, 10n, 11n], lifetimeEpochsIncluded: [] },
+      ]);
+    });
+  });
+});
+
+test('a post-legacy Tide cannot fall back to end time plus one or skip the snapshot', async () => {
+  await withScratchDir(async scratch => {
+    writeTideDocs(
+      scratch,
+      Array.from({ length: 10 }, (_, i) => ({ tide: i + 1, startTime: i * 100 }))
+    );
+    const file = path.join(scratch, 'tide-11.json');
+    const epoch = { id: '11', epochNumber: '11', endTime: '1795532400', endBlock: '125033757' };
+    const snapshot = path.join(scratch, 'prefill-snapshot.json');
+    const { context, epochs, stats } = recordingContext();
+    fs.writeFileSync(file, encodeDocument(11, epoch, [], 'test'));
+    for (const withSnapshot of [false, true]) {
+      if (withSnapshot) fs.writeFileSync(snapshot, encodeSnapshot({}, 125039690, 11, 'test'));
+      await withPrefill(scratch, async () => {
+        await assert.rejects(
+          prefillHistoricEpochsIfNeeded(context, 1795532401),
+          /missing next Tide start after Tide 11/
+        );
+      });
+    }
+    fs.unlinkSync(snapshot);
+    fs.writeFileSync(file, encodeDocument(11, epoch, [], 'test', 1795534200));
+    await withPrefill(scratch, async () => {
+      await assert.rejects(
+        prefillHistoricEpochsIfNeeded(context, 1795534200),
+        /missing settlement snapshot for Tide 11/
+      );
+    });
+    fs.writeFileSync(snapshot, JSON.stringify({ boundaryBlock: 125039690, tables: {} }));
+    await withPrefill(scratch, async () => {
+      await assert.rejects(
+        prefillHistoricEpochsIfNeeded(context, 1795534200),
+        /missing lastTide for Tide 11/
+      );
+    });
+    assert.equal(epochs.size, 0);
+    assert.equal(stats.size, 0);
+  });
+});
+
+test('a Tide with an explicit cutoff requires a matching snapshot and a valid gap', async () => {
+  await withScratchDir(async scratch => {
+    const file = path.join(scratch, 'tide-1.json');
+    const epoch = { id: '1', epochNumber: '1', endTime: '2000', endBlock: '200' };
+    const { context, epochs } = recordingContext();
+    for (const invalid of [0, 1999, 2000.5]) {
+      fs.writeFileSync(file, encodeDocument(1, epoch, [], 'test', invalid));
+      await withPrefill(scratch, () => {
+        assert.throws(() => loadPrefilledTides(), /invalid next Tide start/);
+      });
+    }
+    fs.writeFileSync(file, encodeDocument(1, epoch, [], 'test', 2100));
+    await withPrefill(scratch, async () => {
+      await assert.rejects(
+        () => prefillHistoricEpochsIfNeeded(context, 2100),
+        /missing settlement snapshot for Tide 1/
+      );
+    });
+    assert.equal(epochs.size, 0);
+  });
+});
+
 test('a prefilled set with no endTime anywhere covers nothing', async () => {
   // Neither an override for the next tide nor any endTime to fall back on: rather than
   // guess a bound, cover nothing and let the tide be indexed normally.
@@ -488,11 +600,12 @@ function writeTideDocs(
       startTime: t.startTime,
       isActive: false,
     };
-    if (t.endTime !== undefined) epoch.endTime = t.endTime;
+    if (t.endTime !== undefined || t.tide > 8) epoch.endTime = t.endTime ?? t.startTime + 50;
     fs.writeFileSync(
       path.join(dir, `tide-${t.tide}.json`),
       JSON.stringify({
         tide: t.tide,
+        nextTideStartTime: t.tide > 8 ? t.startTime + 100 : undefined,
         epoch,
         fields: [],
         totalEntries: 0,
@@ -596,7 +709,7 @@ test('the boundary snapshot is written after the tides with typed cells', async 
     fs.writeFileSync(
       path.join(scratch, 'prefill-snapshot.json'),
       JSON.stringify({
-        boundaryBlock: 99,
+        boundaryBlock: 200,
         exportedAt: 'x',
         source: 'test',
         tables: {
@@ -634,13 +747,58 @@ test('the boundary snapshot is written after the tides with typed cells', async 
   });
 });
 
+test('the snapshot restores verified lending state without querying each user', async () => {
+  await withScratchDir(async scratch => {
+    fs.copyFileSync(path.join(FIXTURES, 'tide-1.json'), path.join(scratch, 'tide-1.json'));
+    const tables = {
+      User: {
+        columns: [
+          { name: 'id', type: classify('text', null) },
+          { name: 'borrowedReservesCount', type: classify('integer', null) },
+        ],
+        rows: [
+          ['closed', '0'],
+          ['active', '1'],
+        ],
+      },
+      UserReservePoints: {
+        columns: [
+          { name: 'id', type: classify('text', null) },
+          { name: 'lastDepositTokens', type: classify('double precision', null) },
+          { name: 'totalPoints', type: classify('numeric', null) },
+        ],
+        rows: [['treasury:r', '0.0195', '9007199254740993']],
+      },
+    };
+    fs.writeFileSync(
+      path.join(scratch, 'prefill-snapshot.json'),
+      encodeSnapshot(tables, 200, 1, 'test')
+    );
+    const { context } = recordingContext();
+    const users: unknown[] = [];
+    const balances: unknown[] = [];
+    Object.assign(context, {
+      User: { set: (row: unknown) => users.push(row) },
+      UserReservePoints: { set: (row: unknown) => balances.push(row) },
+    });
+    await withPrefill(scratch, () => prefillHistoricEpochsIfNeeded(context, AFTER_BOUNDARY));
+    assert.deepEqual(users, [
+      { id: 'closed', borrowedReservesCount: 0 },
+      { id: 'active', borrowedReservesCount: 1 },
+    ]);
+    assert.deepEqual(balances, [
+      { id: 'treasury:r', lastDepositTokens: 0.0195, totalPoints: 9007199254740993n },
+    ]);
+  });
+});
+
 test('a snapshot table with no entity store is a schema mismatch and throws', async () => {
   await withScratchDir(async scratch => {
     fs.copyFileSync(path.join(FIXTURES, 'tide-1.json'), path.join(scratch, 'tide-1.json'));
     fs.writeFileSync(
       path.join(scratch, 'prefill-snapshot.json'),
       JSON.stringify({
-        boundaryBlock: 99,
+        boundaryBlock: 200,
         exportedAt: 'x',
         source: 'test',
         tables: {
@@ -683,13 +841,31 @@ test('a tide set that does not start at tide-1 is refused for the same reason', 
   });
 });
 
+test('a legacy snapshot cannot cover a Tide that ended after its boundary block', async () => {
+  await withScratchDir(async scratch => {
+    fs.copyFileSync(path.join(FIXTURES, 'tide-1.json'), path.join(scratch, 'tide-1.json'));
+    fs.writeFileSync(
+      path.join(scratch, 'prefill-snapshot.json'),
+      JSON.stringify({ boundaryBlock: 199, tables: {} })
+    );
+    const { context, stats } = recordingContext();
+    await withPrefill(scratch, async () => {
+      await assert.rejects(
+        () => prefillHistoricEpochsIfNeeded(context, AFTER_BOUNDARY),
+        /boundary block 199 precedes the end of Tide 1 at block 200/
+      );
+    });
+    assert.equal(stats.size, 0);
+  });
+});
+
 test('a snapshot that names a different last tide than the files present is refused', async () => {
   await withScratchDir(async scratch => {
     fs.copyFileSync(path.join(FIXTURES, 'tide-1.json'), path.join(scratch, 'tide-1.json'));
     fs.writeFileSync(
       path.join(scratch, 'prefill-snapshot.json'),
       JSON.stringify({
-        boundaryBlock: 99,
+        boundaryBlock: 200,
         lastTide: 8,
         exportedAt: 'x',
         source: 'test',
@@ -712,7 +888,7 @@ test('a snapshot that names the last tide present is applied', async () => {
     fs.writeFileSync(
       path.join(scratch, 'prefill-snapshot.json'),
       JSON.stringify({
-        boundaryBlock: 99,
+        boundaryBlock: 200,
         lastTide: 1,
         exportedAt: 'x',
         source: 'test',
