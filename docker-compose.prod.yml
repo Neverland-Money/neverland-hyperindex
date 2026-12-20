@@ -20,7 +20,7 @@ services:
       - hyperindex
 
   hasura:
-    image: hasura/graphql-engine:v2.36.0
+    image: hasura/graphql-engine:v2.51.10
     container_name: neverland-hasura
     restart: unless-stopped
     # No ports published — cloudflared reaches hasura at http://hasura:8080
