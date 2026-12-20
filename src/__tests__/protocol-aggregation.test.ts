@@ -19,9 +19,15 @@ import {
   updateProtocolStatsIncremental,
   updateReserveUsdValues,
 } from '../helpers/protocolAggregation';
-import { processCashWithdrawal, TestHelpers, type MockDb } from './v3-test-helpers';
+import {
+  processCashWithdrawal,
+  processEvents,
+  TestHelpers,
+  type MockDb,
+  type MockEvent,
+} from './v3-test-helpers';
 
-import type { handlerContext } from '../../generated';
+import type { EvmOnEventContext as handlerContext } from 'envio';
 
 process.env.ENVIO_ENABLE_EXTERNAL_CALLS = 'false';
 process.env.ENVIO_ENABLE_ETH_CALLS = 'false';
@@ -167,6 +173,68 @@ function assertApprox(actual: number, expected: number, epsilon = 1e-6) {
   assert.ok(Math.abs(actual - expected) < epsilon, `expected ${expected} got ${actual}`);
 }
 
+test('a price batch preloads both observations before writing them in log order', async () => {
+  const mockDb = TestHelpers.MockDb.createMockDb();
+  const eventData = createEventDataFactory();
+  const reads: bigint[] = [];
+  const prices = [100000000n, 200000000n];
+  const events = prices.map(price => {
+    const event = TestHelpers.AToken.PriceObserved.createMockEvent({
+      asset: ADDRESSES.assetA,
+      oracle: ADDRESSES.pool,
+      baseUnit: 100000000n,
+      ok: true,
+      ...eventData(1, 1001, ADDRESSES.aTokenA),
+    });
+    // The handler reads the price once per pass, including the read-only preload.
+    Object.defineProperty(event.params, 'price', {
+      get() {
+        reads.push(price);
+        return price;
+      },
+    });
+    return event;
+  });
+
+  const result = await processEvents({ events, mockDb });
+  assert.deepEqual(reads.slice(0, 2).sort(), prices);
+  assert.deepEqual(reads.slice(2), prices);
+  assert.equal(mockDb.entities.PriceOracleAsset.get(ADDRESSES.assetA), undefined);
+  assert.equal(
+    result.mockDb.entities.PriceOracleAsset.get(ADDRESSES.assetA)?.priceInEth,
+    prices[1]
+  );
+});
+
+test('a failed preload is retried in order and a failed write rejects the batch', async () => {
+  const mockDb = TestHelpers.MockDb.createMockDb();
+  const event = TestHelpers.AToken.PriceObserved.createMockEvent({
+    asset: ADDRESSES.assetA,
+    oracle: ADDRESSES.pool,
+    baseUnit: 100000000n,
+    ok: true,
+    ...createEventDataFactory()(1, 1001, ADDRESSES.aTokenA),
+  });
+  let reads = 0;
+  Object.defineProperty(event.params, 'price', {
+    get() {
+      reads += 1;
+      if (reads === 1) throw new Error('unavailable during preload');
+      if (reads > 2) throw new Error('missing during processing');
+      return 200000000n;
+    },
+  });
+
+  const batch = { mockDb, events: [event] };
+  const result = await processEvents(batch);
+  assert.equal(
+    result.mockDb.entities.PriceOracleAsset.get(ADDRESSES.assetA)?.priceInEth,
+    200000000n
+  );
+  await assert.rejects(processEvents(batch), /missing during processing/);
+  assert.equal(reads, 4);
+});
+
 test('protocol stats aggregate supplies across reserves', async () => {
   const TestHelpers = loadTestHelpers();
   let mockDb: MockDb = TestHelpers.MockDb.createMockDb();
@@ -201,6 +269,7 @@ test('protocol stats aggregate supplies across reserves', async () => {
     ...eventData(1, 1001, ADDRESSES.aTokenA),
   });
   mockDb = await TestHelpers.AToken.Mint.processEvent({ event: supplyA, mockDb });
+  mockDb = await poolAction(mockDb, supplyA, 'Supply', 1000n * UNIT);
 
   const supplyB = TestHelpers.AToken.Mint.createMockEvent({
     caller: ADDRESSES.user,
@@ -211,6 +280,7 @@ test('protocol stats aggregate supplies across reserves', async () => {
     ...eventData(2, 1002, ADDRESSES.aTokenB),
   });
   mockDb = await TestHelpers.AToken.Mint.processEvent({ event: supplyB, mockDb });
+  mockDb = await poolAction(mockDb, supplyB, 'Supply', 500n * UNIT, ADDRESSES.assetB);
 
   const stats = mockDb.entities.ProtocolStats.get('1');
   assert.ok(stats);
@@ -252,7 +322,10 @@ test('aggregation helpers return early when data is missing', async () => {
     PriceOracleAsset: noopStore,
   } as unknown as handlerContext;
 
-  await updateReserveUsdValues(contextMissingReserve, 'missing', 'asset', 0);
+  await updateReserveUsdValues(contextMissingReserve, 'missing', 'asset', {
+    number: 0,
+    timestamp: 0,
+  });
 
   const contextMissingOracle = {
     Reserve: {
@@ -271,7 +344,10 @@ test('aggregation helpers return early when data is missing', async () => {
     PriceOracleAsset: noopStore,
   } as unknown as handlerContext;
 
-  await updateReserveUsdValues(contextMissingOracle, 'reserve', 'asset', 0);
+  await updateReserveUsdValues(contextMissingOracle, 'reserve', 'asset', {
+    number: 0,
+    timestamp: 0,
+  });
 
   // No ProtocolStats row: the delta is refused rather than applied, which is
   // the signal updateReserveUsdValues uses to skip the pool row too.
@@ -302,7 +378,7 @@ test('aggregation helpers return early when data is missing', async () => {
   assert.equal(applied, false);
 });
 
-test('borrows and available update after variable debt mint', async () => {
+test('borrows and available update after a debt mint and Pool borrow', async () => {
   const TestHelpers = loadTestHelpers();
   let mockDb: MockDb = TestHelpers.MockDb.createMockDb();
   const eventData = createEventDataFactory();
@@ -326,6 +402,7 @@ test('borrows and available update after variable debt mint', async () => {
     ...eventData(1, 2001, ADDRESSES.aTokenA),
   });
   mockDb = await TestHelpers.AToken.Mint.processEvent({ event: supply, mockDb });
+  mockDb = await poolAction(mockDb, supply, 'Supply', 1000n * UNIT);
 
   const borrow = TestHelpers.VariableDebtToken.Mint.createMockEvent({
     caller: ADDRESSES.user,
@@ -336,6 +413,7 @@ test('borrows and available update after variable debt mint', async () => {
     ...eventData(2, 2002, ADDRESSES.vTokenA),
   });
   mockDb = await TestHelpers.VariableDebtToken.Mint.processEvent({ event: borrow, mockDb });
+  mockDb = await poolAction(mockDb, borrow, 'Borrow', 300n * UNIT);
 
   const stats = mockDb.entities.ProtocolStats.get('1');
   assert.ok(stats);
@@ -555,6 +633,7 @@ for (const [action, tokenLog] of [
     const amount = 6n * UNIT;
     const index = useBurn ? RAY : (6n * RAY) / 5n;
     const reserve = mockDb.entities.Reserve.get(reserveId);
+    assert.ok(reserve);
     mockDb = mockDb.entities.Reserve.set({ ...reserve, liquidityIndex: index });
     if (!withdrawing) {
       const event = TestHelpers.VariableDebtToken.Burn.createMockEvent({
@@ -913,6 +992,7 @@ test('a fee mint preserves the points and collateral of an eligible treasury dep
     ...eventData(TIDE_9_BLOCK, TIDE_9_START, ADDRESSES.aTokenA),
   });
   mockDb = await TestHelpers.AToken.Mint.processEvent({ event: deposit, mockDb });
+  mockDb = await poolAction(mockDb, deposit, 'Supply', 50n * UNIT);
 
   const enable = TestHelpers.Pool.ReserveUsedAsCollateralEnabled.createMockEvent({
     reserve: ADDRESSES.assetA,
@@ -967,8 +1047,10 @@ test('a fee mint preserves the points and collateral of an eligible treasury dep
 
   // An interest-only Mint must still settle an already enrolled deposit.
   const index = (6n * RAY) / 5n;
+  const priorReserve = mockDb.entities.Reserve.get(reserveId);
+  assert.ok(priorReserve);
   mockDb = mockDb.entities.Reserve.set({
-    ...mockDb.entities.Reserve.get(reserveId),
+    ...priorReserve,
     liquidityIndex: index,
   });
   const interest = TestHelpers.AToken.Mint.createMockEvent({
@@ -1041,9 +1123,12 @@ test('treasury mints preserve an existing deposit through partial and full withd
     ...eventData(TIDE_9_BLOCK, TIDE_9_START, ADDRESSES.aTokenA),
   });
   mockDb = await TestHelpers.AToken.Mint.processEvent({ event: deposit, mockDb });
+  mockDb = await poolAction(mockDb, deposit, 'Supply', 8n * UNIT);
   const index = (5n * RAY) / 4n;
+  const priorReserve = mockDb.entities.Reserve.get(reserveId);
+  assert.ok(priorReserve);
   mockDb = mockDb.entities.Reserve.set({
-    ...mockDb.entities.Reserve.get(reserveId),
+    ...priorReserve,
     liquidityIndex: index,
   });
   const mint = TestHelpers.AToken.Mint.createMockEvent({
@@ -1093,8 +1178,10 @@ test('transferring the last scaled aToken clears the deposit checkpoint and hist
   const receiver = '0x0000000000000000000000000000000000001009';
   const eventData = createEventDataFactory();
   const index = (5n * RAY) / 4n;
+  const priorReserve = seeded.entities.Reserve.get(reserveId);
+  assert.ok(priorReserve);
   let mockDb = seeded.entities.Reserve.set({
-    ...seeded.entities.Reserve.get(reserveId),
+    ...priorReserve,
     liquidityIndex: index,
   });
   const mint = TestHelpers.AToken.Mint.createMockEvent({
@@ -1237,6 +1324,7 @@ test('a partial withdrawal debits the token delta and records the Pool amount', 
     ...eventData(TIDE_9_BLOCK, TIDE_9_START, ADDRESSES.aTokenA),
   });
   let mockDb = await TestHelpers.AToken.Mint.processEvent({ event: mint, mockDb: seeded });
+  mockDb = await poolAction(mockDb, mint, 'Supply', 7n);
   // Six shares display as 7 at index 1.2. Paying out 5 burns five shares, so the
   // rounded balance falls by 6 in the token log while the Pool reports 5.
   const burn = TestHelpers.AToken.Burn.createMockEvent({
@@ -1249,9 +1337,11 @@ test('a partial withdrawal debits the token delta and records the Pool amount', 
   });
   mockDb = await processCashWithdrawal(mockDb, burn, ADDRESSES.pool, ADDRESSES.assetA, 5n);
 
+  assertCashHistory(mockDb, burn, reserveId);
   const position = mockDb.entities.UserReserve.get(positionId);
   assert.equal(position?.scaledATokenBalance, 1n);
   assert.equal(position?.currentATokenBalance, 1n);
+  assert.equal(mockDb.entities.Reserve.get(reserveId)?.availableLiquidity, 100n * UNIT + 2n);
   assert.equal(mockDb.entities.RedeemUnderlying.getAll()[0].amount, 5n);
   assert.equal(mockDb.entities.Reserve.get(reserveId)?.lifetimeWithdrawals, 5n);
 });
@@ -1289,6 +1379,7 @@ test('a liquidation smaller than accrued interest reduces debt through Mint with
     ...eventData(TIDE_9_BLOCK, TIDE_9_START, ADDRESSES.vTokenA),
   });
   mockDb = await TestHelpers.VariableDebtToken.Mint.processEvent({ event: borrow, mockDb });
+  mockDb = await poolAction(mockDb, borrow, 'Borrow', 50n * UNIT);
   const timestamp = TIDE_9_START + SECONDS_PER_DAY;
   const { mockEventData } = eventData(TIDE_9_BLOCK + 1, timestamp, ADDRESSES.vTokenA);
   const repayment = TestHelpers.VariableDebtToken.Mint.createMockEvent({
@@ -1362,6 +1453,57 @@ test('debt reconstruction switches separately at each lending core upgrade', () 
   }
 });
 
+test('settlement values balances with the rounding of the block on each side of the upgrade', async () => {
+  const cutover = 85_624_557;
+  const other = '0x0000000000000000000000000000000000001009';
+  const timestamp = TIDE_9_START + 3600;
+  const activityId = `${ADDRESSES.user}:9:${Math.floor(timestamp / SECONDS_PER_DAY)}`;
+  // Three shares at 1.5 hold 4.5 tokens: half-up gives 5, the upgrade floors to 4.
+  // Three debt shares at 1.1 owe 3.3: half-up gives 3, the upgrade rounds up to 4.
+  for (const [block, supplyUnits, debtUnits] of [
+    [cutover - 1, 5, 3],
+    [cutover, 4, 4],
+  ] as const) {
+    assert.equal(usesDirectionalRounding(ADDRESSES.pool, block), block >= cutover);
+    const { mockDb: seeded, reserveId } = seedActiveMarket();
+    const reserve = seeded.entities.Reserve.get(reserveId);
+    assert.ok(reserve);
+    let mockDb = seeded.entities.Reserve.set({
+      ...reserve,
+      liquidityIndex: (15n * RAY) / 10n,
+      variableBorrowIndex: (11n * RAY) / 10n,
+      lastUpdateTimestamp: timestamp,
+    });
+    mockDb = mockDb.entities.UserReserve.set({
+      id: `${ADDRESSES.user}-${reserveId}`,
+      pool_id: ADDRESSES.pool,
+      user_id: ADDRESSES.user,
+      reserve_id: reserveId,
+      scaledATokenBalance: 3n,
+      scaledTreasuryFees: 0n,
+      currentATokenBalance: 4n,
+      scaledDebt: 3n,
+      currentDebt: 4n,
+      liquidityRate: 0n,
+      variableBorrowIndex: (11n * RAY) / 10n,
+      usageAsCollateralEnabledOnUser: false,
+      lastUpdateTimestamp: timestamp,
+    });
+    // Sending one share settles the sender on its balance before the transfer.
+    const transfer = TestHelpers.AToken.BalanceTransfer.createMockEvent({
+      from: ADDRESSES.user,
+      to: other,
+      value: 1n,
+      index: (15n * RAY) / 10n,
+      ...createEventDataFactory()(block, timestamp, ADDRESSES.aTokenA),
+    });
+    mockDb = await TestHelpers.AToken.BalanceTransfer.processEvent({ event: transfer, mockDb });
+    const activity = mockDb.entities.UserDailyActivity.get(activityId);
+    assertApprox(activity?.dailySupplyUsdHighwater ?? 0, (supplyUnits / 1e6) * 2, 1e-12);
+    assertApprox(activity?.dailyBorrowUsdHighwater ?? 0, (debtUnits / 1e6) * 2, 1e-12);
+  }
+});
+
 test('partial repayments through Mint and Burn preserve a real one-unit loan', async () => {
   const { mockDb: seeded, reserveId } = seedActiveMarket();
   const eventData = createEventDataFactory();
@@ -1374,8 +1516,10 @@ test('partial repayments through Mint and Burn preserve a real one-unit loan', a
     [31n, 0n, (101n * RAY) / 100n, 0, 30n],
     [4n, 5n, (12n * RAY) / 10n, 1, 29n],
   ] as const) {
+    const priorReserve = mockDb.entities.Reserve.get(reserveId);
+    assert.ok(priorReserve);
     mockDb = mockDb.entities.Reserve.set({
-      ...mockDb.entities.Reserve.get(reserveId),
+      ...priorReserve,
       variableBorrowIndex: index,
     });
     const event = TestHelpers.VariableDebtToken.Mint.createMockEvent({
@@ -1448,6 +1592,39 @@ test('a full repayment closes the reserve even when the two rounded deltas diffe
   assert.equal(mockDb.entities.VTokenBalanceHistoryItem.get(historyId)?.currentDebt, 0n);
 });
 
+test('closing a debt never drives a zero stored debt count below zero', async () => {
+  const { mockDb: seeded, reserveId } = seedActiveMarket();
+  const eventData = createEventDataFactory();
+  const user = ADDRESSES.user;
+  const mint = TestHelpers.VariableDebtToken.Mint.createMockEvent({
+    caller: user,
+    onBehalfOf: user,
+    value: 100n,
+    balanceIncrease: 0n,
+    index: RAY,
+    ...eventData(TIDE_9_BLOCK, TIDE_9_START, ADDRESSES.vTokenA),
+  });
+  let mockDb = await TestHelpers.VariableDebtToken.Mint.processEvent({
+    event: mint,
+    mockDb: seeded,
+  });
+  const opened = mockDb.entities.User.get(user);
+  assert.equal(opened?.borrowedReservesCount, 1);
+  // A stored count that already reads zero must stay zero when the position closes.
+  mockDb = mockDb.entities.User.set({ ...opened!, borrowedReservesCount: 0 });
+  const burn = TestHelpers.VariableDebtToken.Burn.createMockEvent({
+    from: user,
+    target: user,
+    value: 100n,
+    balanceIncrease: 0n,
+    index: RAY,
+    ...eventData(TIDE_9_BLOCK + 1, TIDE_9_START + 1, ADDRESSES.vTokenA),
+  });
+  mockDb = await TestHelpers.VariableDebtToken.Burn.processEvent({ event: burn, mockDb });
+  assert.equal(mockDb.entities.UserReserve.get(`${user}-${reserveId}`)?.scaledDebt, 0n);
+  assert.equal(mockDb.entities.User.get(user)?.borrowedReservesCount, 0);
+});
+
 test('a rounded repayment preserves the debt of other borrowers', async () => {
   const { mockDb: seeded, reserveId } = seedActiveMarket();
   const eventData = createEventDataFactory();
@@ -1480,6 +1657,7 @@ test('a rounded repayment preserves the debt of other borrowers', async () => {
   });
   mockDb = await TestHelpers.VariableDebtToken.Burn.processEvent({ event: burn, mockDb });
 
+  mockDb = await poolAction(mockDb, burn, 'Repay', 8n);
   const position = mockDb.entities.UserReserve.get(positionId);
   const historyId = `${positionId}:${burn.transaction.hash}:${burn.logIndex}`;
   const history = mockDb.entities.VTokenBalanceHistoryItem.get(historyId);
@@ -1564,6 +1742,7 @@ test('an OTC return supplied onBehalfOf the treasury is a deposit, not revenue',
     ...eventData(1, 3001, ADDRESSES.aTokenA),
   });
   mockDb = await TestHelpers.AToken.Mint.processEvent({ event: otcReturn, mockDb });
+  mockDb = await poolAction(mockDb, otcReturn, 'Supply', 250n * UNIT);
 
   const stats = mockDb.entities.ProtocolStats.get('1');
   assertApprox(stats?.protocolRevenueUsd ?? 0, 0);
@@ -1620,6 +1799,7 @@ test('a deposit made by the treasury after a fee mint adds liquidity and registe
     ...eventData(1, 3001, ADDRESSES.aTokenA),
   });
   mockDb = await TestHelpers.AToken.Mint.processEvent({ event: deposit, mockDb });
+  mockDb = await poolAction(mockDb, deposit, 'Supply', 50n * UNIT);
 
   const stats = mockDb.entities.ProtocolStats.get('1');
   assertApprox(stats?.protocolRevenueUsd ?? 0, 0);
@@ -1708,6 +1888,7 @@ test('withdrawals reduce supplies and available', async () => {
     ...eventData(1, 5001, ADDRESSES.aTokenA),
   });
   mockDb = await TestHelpers.AToken.Mint.processEvent({ event: supply, mockDb });
+  mockDb = await poolAction(mockDb, supply, 'Supply', 1000n * UNIT);
 
   const burn = TestHelpers.AToken.Burn.createMockEvent({
     from: ADDRESSES.user,
@@ -1800,4 +1981,605 @@ test('per-pool stats split by pool while protocol total sums all pools', async (
   assert.equal(stats?.tvlE8, suppliesAE8 + suppliesBE8);
   assertApprox(stats?.tvlUsd ?? 0, toUsd(suppliesAE8 + suppliesBE8));
   assert.equal(stats?.tvlE8, (poolStatsA?.tvlE8 ?? 0n) + (poolStatsB?.tvlE8 ?? 0n));
+});
+
+const ROUNDING_INDEX = (12n * RAY) / 10n;
+
+// Emit the Pool leg after its token log without conflating the two amounts.
+async function poolAction(
+  mockDb: MockDb,
+  token: MockEvent,
+  action: 'Supply' | 'Borrow' | 'Repay',
+  amount: bigint,
+  reserve = ADDRESSES.assetA,
+  useATokens = false,
+  pool = ADDRESSES.pool
+) {
+  const mockEventData = {
+    block: token.block,
+    transaction: token.transaction,
+    srcAddress: pool,
+    logIndex: (token.logIndex ?? 0) + 1,
+  };
+  const user = token.params.onBehalfOf ?? token.params.from;
+  const event = TestHelpers.Pool[action].createMockEvent({
+    user: token.params.caller ?? user,
+    reserve,
+    amount,
+    mockEventData,
+    ...(action === 'Repay'
+      ? { repayer: user, useATokens }
+      : { onBehalfOf: user, referralCode: 0, interestRateMode: 2, borrowRate: 0n }),
+  });
+  return TestHelpers.Pool[action].processEvent({ event, mockDb });
+}
+
+function assertCashHistory(mockDb: MockDb, token: MockEvent, reserveId: string) {
+  assert.ok(token.transaction);
+  const reserve = mockDb.entities.Reserve.get(reserveId);
+  const history = mockDb.entities.ReserveParamsHistoryItem.get(
+    `${token.transaction.hash}-${token.logIndex}`
+  );
+  assert.ok(history && reserve);
+  for (const field of [
+    'availableLiquidity',
+    'lifetimeLiquidity',
+    'lifetimeWithdrawals',
+    'lifetimeBorrows',
+    'lifetimeRepayments',
+    'lifetimeLiquidated',
+    'utilizationRate',
+  ] as const) {
+    assert.equal(history[field], reserve[field], field);
+  }
+  assert.deepEqual(mockDb.entities.PendingReserveCash.getAll(), []);
+}
+
+test('supply books seven units of cash while the token balance increases by six', async () => {
+  const { mockDb: seeded, reserveId } = seedActiveMarket(0n);
+  const event = TestHelpers.AToken.Mint.createMockEvent({
+    caller: ADDRESSES.user,
+    onBehalfOf: ADDRESSES.user,
+    value: 6n,
+    balanceIncrease: 0n,
+    index: ROUNDING_INDEX,
+    ...createEventDataFactory()(TIDE_9_BLOCK, TIDE_9_START, ADDRESSES.aTokenA),
+  });
+  const minted = await TestHelpers.AToken.Mint.processEvent({ event, mockDb: seeded });
+  const supplied = await poolAction(minted, event, 'Supply', 7n);
+  assertCashHistory(supplied, event, reserveId);
+  const reserve = supplied.entities.Reserve.get(reserveId);
+  assert.equal(reserve?.availableLiquidity, 7n);
+  assert.equal(reserve?.lifetimeLiquidity, 7n);
+  assert.equal(reserve?.totalATokenSupply, 6n);
+  assert.equal(reserve?.totalSupplies, 6n);
+  assert.equal(reserve?.totalLiquidity, 6n);
+  assert.equal(reserve?.utilizationRate, 0);
+  assert.equal(supplied.entities.PoolStats.get(ADDRESSES.pool)?.utilizationRate, 0);
+  assert.equal(supplied.entities.ProtocolStats.get('1')?.utilizationRate, 0);
+  assert.equal(
+    supplied.entities.UserReserve.get(`${ADDRESSES.user}-${reserveId}`)?.scaledATokenBalance,
+    5n
+  );
+  assert.equal(supplied.entities.ProtocolStats.get('1')?.availableE8, 1400n);
+  assert.equal(minted.entities.Reserve.get(reserveId)?.availableLiquidity, 0n);
+});
+
+test('reserve utilization revalues scaled debt at the latest index without rebooking debt', async () => {
+  for (const [block, debt] of [
+    [85_624_556, 1],
+    [85_624_557, 2],
+  ] as const) {
+    const { mockDb: seeded, reserveId } = seedActiveMarket(99n);
+    const eventData = createEventDataFactory();
+    const reserve = seeded.entities.Reserve.get(reserveId);
+    assert.ok(reserve);
+    let mockDb = seeded.entities.Reserve.set({
+      ...reserve,
+      totalScaledDebt: 1n,
+      totalCurrentDebt: 1n,
+    });
+    const update = TestHelpers.Pool.ReserveDataUpdated.createMockEvent({
+      reserve: ADDRESSES.assetA,
+      liquidityIndex: RAY,
+      variableBorrowIndex: ROUNDING_INDEX,
+      ...eventData(block, TIDE_9_START, ADDRESSES.pool),
+    });
+    mockDb = await TestHelpers.Pool.ReserveDataUpdated.processEvent({ event: update, mockDb });
+    assertApprox(mockDb.entities.Reserve.get(reserveId)?.utilizationRate, debt / (99 + debt));
+
+    // The following supply adds one unit of cash. No debt token event follows it.
+    const mint = TestHelpers.AToken.Mint.createMockEvent({
+      caller: ADDRESSES.user,
+      onBehalfOf: ADDRESSES.user,
+      value: 1n,
+      index: RAY,
+      ...eventData(block, TIDE_9_START, ADDRESSES.aTokenA),
+    });
+    mockDb = await TestHelpers.AToken.Mint.processEvent({ event: mint, mockDb });
+    mockDb = await poolAction(mockDb, mint, 'Supply', 1n);
+    assertCashHistory(mockDb, mint, reserveId);
+    assertApprox(mockDb.entities.Reserve.get(reserveId)?.utilizationRate, debt / (100 + debt));
+    assert.equal(mockDb.entities.Reserve.get(reserveId)?.totalCurrentDebt, 1n);
+    assert.equal(mockDb.entities.ReserveAggregate.get(reserveId)?.borrowsE8, 200n);
+  }
+});
+
+test('Pool borrow and cash repay use five even when debt increases by six then falls by four', async () => {
+  const { mockDb: seeded, reserveId } = seedActiveMarket(100n);
+  const eventData = createEventDataFactory();
+  const user = ADDRESSES.user;
+  const id = `${user}-${reserveId}`;
+  const mint = TestHelpers.VariableDebtToken.Mint.createMockEvent({
+    caller: user,
+    onBehalfOf: user,
+    value: 6n,
+    balanceIncrease: 0n,
+    index: ROUNDING_INDEX,
+    ...eventData(TIDE_9_BLOCK, TIDE_9_START, ADDRESSES.vTokenA),
+  });
+  let mockDb = await TestHelpers.VariableDebtToken.Mint.processEvent({
+    event: mint,
+    mockDb: seeded,
+  });
+  mockDb = await poolAction(mockDb, mint, 'Borrow', 5n);
+  assertCashHistory(mockDb, mint, reserveId);
+  assert.equal(mockDb.entities.Reserve.get(reserveId)?.availableLiquidity, 95n);
+  assert.equal(mockDb.entities.Reserve.get(reserveId)?.lifetimeBorrows, 5n);
+  const usage = 6 / (95 + 6);
+  assertApprox(mockDb.entities.Reserve.get(reserveId)?.utilizationRate, usage);
+  assertApprox(mockDb.entities.PoolStats.get(ADDRESSES.pool)?.utilizationRate, usage);
+  assertApprox(mockDb.entities.ProtocolStats.get('1')?.utilizationRate, usage);
+  assert.equal(mockDb.entities.UserReserve.get(id)?.scaledDebt, 5n);
+  assert.equal(mockDb.entities.ProtocolStats.get('1')?.availableE8, 19000n);
+  const burn = TestHelpers.VariableDebtToken.Burn.createMockEvent({
+    from: user,
+    target: user,
+    value: 4n,
+    balanceIncrease: 0n,
+    index: ROUNDING_INDEX,
+    ...eventData(TIDE_9_BLOCK + 1, TIDE_9_START + 1, ADDRESSES.vTokenA),
+  });
+  mockDb = await TestHelpers.VariableDebtToken.Burn.processEvent({ event: burn, mockDb });
+  mockDb = await poolAction(mockDb, burn, 'Repay', 5n);
+  assertCashHistory(mockDb, burn, reserveId);
+  assert.equal(mockDb.entities.Reserve.get(reserveId)?.availableLiquidity, 100n);
+  assert.equal(mockDb.entities.Reserve.get(reserveId)?.lifetimeRepayments, 5n);
+  assert.equal(mockDb.entities.UserReserve.get(id)?.scaledDebt, 1n);
+  assert.equal(mockDb.entities.UserReserve.get(id)?.currentDebt, 2n);
+  assert.equal(mockDb.entities.User.get(user)?.borrowedReservesCount, 1);
+  assert.equal(mockDb.entities.ProtocolStats.get('1')?.availableE8, 20000n);
+});
+
+test('repaying five with aTokens burns six deposit units without moving reserve cash', async () => {
+  const { mockDb: seeded, reserveId } = seedActiveMarket(100n);
+  const eventData = createEventDataFactory();
+  const user = ADDRESSES.user;
+  const mint = TestHelpers.AToken.Mint.createMockEvent({
+    caller: user,
+    onBehalfOf: user,
+    value: 7n,
+    balanceIncrease: 0n,
+    index: ROUNDING_INDEX,
+    ...eventData(TIDE_9_BLOCK, TIDE_9_START, ADDRESSES.aTokenA),
+  });
+  let mockDb = await TestHelpers.AToken.Mint.processEvent({ event: mint, mockDb: seeded });
+  mockDb = await poolAction(mockDb, mint, 'Supply', 8n);
+  const debt = TestHelpers.VariableDebtToken.Mint.createMockEvent({
+    caller: user,
+    onBehalfOf: user,
+    value: 5n,
+    balanceIncrease: 0n,
+    index: RAY,
+    ...eventData(TIDE_9_BLOCK + 1, TIDE_9_START + 1, ADDRESSES.vTokenA),
+  });
+  mockDb = await TestHelpers.VariableDebtToken.Mint.processEvent({ event: debt, mockDb });
+  mockDb = await poolAction(mockDb, debt, 'Borrow', 5n);
+  const before = mockDb.entities.Reserve.get(reserveId)?.availableLiquidity;
+  const { mockEventData } = eventData(TIDE_9_BLOCK + 2, TIDE_9_START + 2, ADDRESSES.vTokenA);
+  const repayment = TestHelpers.VariableDebtToken.Burn.createMockEvent({
+    from: user,
+    target: user,
+    value: 5n,
+    balanceIncrease: 0n,
+    index: RAY,
+    mockEventData,
+  });
+  mockDb = await TestHelpers.VariableDebtToken.Burn.processEvent({ event: repayment, mockDb });
+  const debit = TestHelpers.AToken.Burn.createMockEvent({
+    from: user,
+    target: user,
+    value: 6n,
+    balanceIncrease: 0n,
+    index: ROUNDING_INDEX,
+    mockEventData: { ...mockEventData, srcAddress: ADDRESSES.aTokenA, logIndex: 4 },
+  });
+  mockDb = await TestHelpers.AToken.Burn.processEvent({ event: debit, mockDb });
+  mockDb = await poolAction(mockDb, debit, 'Repay', 5n, ADDRESSES.assetA, true);
+  assert.equal(mockDb.entities.Reserve.get(reserveId)?.availableLiquidity, before);
+  assert.equal(mockDb.entities.Reserve.get(reserveId)?.lifetimeRepayments, 0n);
+  const row = mockDb.entities.UserReserve.get(`${user}-${reserveId}`);
+  assert.equal(row?.scaledATokenBalance, 1n);
+  assert.equal(row?.scaledDebt, 0n);
+  assert.equal(mockDb.entities.User.get(user)?.borrowedReservesCount, 0);
+  assert.equal(mockDb.entities.PendingATokenDebit.getAll().length, 0);
+  assert.deepEqual(mockDb.entities.PendingReserveCash.getAll(), []);
+});
+
+test('liquidation books exact debt cash and only pays out collateral for an underlying payout', async () => {
+  for (const receiveAToken of [false, true]) {
+    const { mockDb: seeded, reserveId } = seedActiveMarket(100n);
+    const { mockDb: both, reserveId: collateralId } = seedReserve(seeded, {
+      pool: ADDRESSES.pool,
+      asset: ADDRESSES.assetB,
+      aToken: ADDRESSES.aTokenB,
+      vToken: ADDRESSES.vTokenB,
+      priceE8: 100000000n,
+      timestamp: TIDE_9_START,
+      availableLiquidity: 50n,
+      totalLiquidity: 50n,
+    });
+    const eventData = createEventDataFactory();
+    const user = ADDRESSES.user;
+    const debt = TestHelpers.VariableDebtToken.Mint.createMockEvent({
+      caller: user,
+      onBehalfOf: user,
+      value: 6n,
+      balanceIncrease: 0n,
+      index: ROUNDING_INDEX,
+      ...eventData(TIDE_9_BLOCK, TIDE_9_START, ADDRESSES.vTokenA),
+    });
+    let mockDb = await TestHelpers.VariableDebtToken.Mint.processEvent({
+      event: debt,
+      mockDb: both,
+    });
+    mockDb = await poolAction(mockDb, debt, 'Borrow', 5n);
+    const { mockEventData } = eventData(TIDE_9_BLOCK + 1, TIDE_9_START + 1, ADDRESSES.vTokenA);
+    const burn = TestHelpers.VariableDebtToken.Burn.createMockEvent({
+      from: user,
+      target: user,
+      value: 4n,
+      balanceIncrease: 0n,
+      index: ROUNDING_INDEX,
+      mockEventData,
+    });
+    mockDb = await TestHelpers.VariableDebtToken.Burn.processEvent({ event: burn, mockDb });
+    if (!receiveAToken) {
+      const collateral = TestHelpers.AToken.Burn.createMockEvent({
+        from: user,
+        target: ADDRESSES.pool,
+        value: 12n,
+        balanceIncrease: 0n,
+        index: ROUNDING_INDEX,
+        mockEventData: { ...mockEventData, srcAddress: ADDRESSES.aTokenB, logIndex: 3 },
+      });
+      mockDb = await TestHelpers.AToken.Burn.processEvent({ event: collateral, mockDb });
+    }
+    const call = TestHelpers.Pool.LiquidationCall.createMockEvent({
+      user,
+      liquidator: ADDRESSES.pool,
+      collateralAsset: ADDRESSES.assetB,
+      debtAsset: ADDRESSES.assetA,
+      liquidatedCollateralAmount: 11n,
+      debtToCover: 5n,
+      receiveAToken,
+      mockEventData: { ...mockEventData, srcAddress: ADDRESSES.pool, logIndex: 4 },
+    });
+    mockDb = await TestHelpers.Pool.LiquidationCall.processEvent({ event: call, mockDb });
+    assertCashHistory(mockDb, burn, reserveId);
+    if (!receiveAToken) assertCashHistory(mockDb, { ...burn, logIndex: 3 }, collateralId);
+    assert.equal(mockDb.entities.Reserve.get(reserveId)?.availableLiquidity, 100n);
+    assert.equal(mockDb.entities.Reserve.get(reserveId)?.lifetimeRepayments, 5n);
+    assert.equal(
+      mockDb.entities.Reserve.get(collateralId)?.availableLiquidity,
+      receiveAToken ? 50n : 39n
+    );
+    assert.equal(mockDb.entities.Reserve.get(collateralId)?.lifetimeLiquidated, 11n);
+    assert.equal(mockDb.entities.UserReserve.get(`${user}-${reserveId}`)?.currentDebt, 2n);
+  }
+});
+
+// At 1.5 RAY the two rounded balance changes can cancel, lose a unit or gain one.
+for (const { enabled, shares, balances, before, after } of [
+  { enabled: 'sender', shares: [2n, 1n], balances: [1n, 3n], before: 3n, after: 1n },
+  { enabled: 'recipient', shares: [2n, 1n], balances: [1n, 3n], before: 1n, after: 3n },
+  { enabled: 'neither', shares: [2n, 2n], balances: [1n, 4n], before: 0n, after: 0n },
+  { enabled: 'both', shares: [2n, 1n], balances: [1n, 3n], before: 4n, after: 4n },
+  { enabled: 'both', shares: [2n, 2n], balances: [1n, 4n], before: 6n, after: 5n },
+  { enabled: 'both', shares: [3n, 1n], balances: [3n, 3n], before: 5n, after: 6n },
+] as const) {
+  test(`transfer with ${enabled} enabled moves collateral from ${before} to ${after}`, async () => {
+    const { mockDb: seeded, reserveId } = seedActiveMarket();
+    const eventData = createEventDataFactory();
+    const from = ADDRESSES.user;
+    const to = '0x0000000000000000000000000000000000001009';
+    let mockDb = seeded;
+    // The stored current balances use the old index. Revalue both sides at 1.5.
+    for (const [side, user, value] of [
+      ['sender', from, shares[0]],
+      ['recipient', to, shares[1]],
+    ] as const) {
+      const event = TestHelpers.AToken.Mint.createMockEvent({
+        caller: user,
+        onBehalfOf: user,
+        value,
+        balanceIncrease: 0n,
+        index: RAY,
+        ...eventData(TIDE_9_BLOCK, TIDE_9_START, ADDRESSES.aTokenA),
+      });
+      mockDb = await TestHelpers.AToken.Mint.processEvent({ event, mockDb });
+      if (enabled === 'both' || enabled === side) {
+        const position = mockDb.entities.UserReserve.get(`${user}-${reserveId}`);
+        assert.ok(position);
+        mockDb = mockDb.entities.UserReserve.set({
+          ...position,
+          usageAsCollateralEnabledOnUser: true,
+        });
+      }
+    }
+    const reserve = mockDb.entities.Reserve.get(reserveId);
+    assert.ok(reserve);
+    mockDb = mockDb.entities.Reserve.set({ ...reserve, totalLiquidityAsCollateral: before });
+    const transfer = TestHelpers.AToken.BalanceTransfer.createMockEvent({
+      from,
+      to,
+      value: 1n,
+      index: (3n * RAY) / 2n,
+      ...eventData(TIDE_9_BLOCK + 1, TIDE_9_START + 1, ADDRESSES.aTokenA),
+    });
+    mockDb = await TestHelpers.AToken.BalanceTransfer.processEvent({ event: transfer, mockDb });
+    assert.deepEqual(
+      [from, to].map(
+        user => mockDb.entities.UserReserve.get(`${user}-${reserveId}`)?.currentATokenBalance
+      ),
+      balances
+    );
+    assert.equal(mockDb.entities.Reserve.get(reserveId)?.totalLiquidityAsCollateral, after);
+    const historyId = `${transfer.transaction.hash}-${transfer.logIndex}`;
+    const history = mockDb.entities.ReserveParamsHistoryItem.get(historyId);
+    assert.equal(history?.totalLiquidityAsCollateral, before === after ? undefined : after);
+    if (enabled === 'both') {
+      // The rounding residue changes collateral alone. It does not update pool cash or TVL.
+      const poolSnapshotId = `${ADDRESSES.pool}-${transfer.block.timestamp}`;
+      assert.equal(mockDb.entities.PoolStatsSnapshot.get(poolSnapshotId), undefined);
+    }
+  });
+}
+
+test('zero-value BalanceTransfer creates no users, reserve lists or positions', async () => {
+  const { mockDb, reserveId } = seedActiveMarket();
+  const from = ADDRESSES.user;
+  const to = '0x0000000000000000000000000000000000001009';
+  const event = TestHelpers.AToken.BalanceTransfer.createMockEvent({
+    from,
+    to,
+    value: 0n,
+    index: RAY,
+    ...createEventDataFactory()(TIDE_9_BLOCK, TIDE_9_START, ADDRESSES.aTokenA),
+  });
+  const result = await TestHelpers.AToken.BalanceTransfer.processEvent({ event, mockDb });
+  for (const address of [from, to]) {
+    assert.equal(result.entities.User.get(address), undefined);
+    assert.equal(result.entities.UserReserveList.get(address), undefined);
+    assert.equal(result.entities.UserReserve.get(`${address}-${reserveId}`), undefined);
+  }
+});
+
+for (const [market, block] of [
+  ['0xb80397a931fcfda3ac999a3a5639c328dc72a58f', 85_339_000],
+  [ADDRESSES.pool, 85_624_557],
+] as const) {
+  test(`VariableDebtToken.Mint switches rounding at block ${block}`, async () => {
+    for (const [height, expected] of [
+      [block - 1, 31n],
+      [block, 30n],
+    ] as const) {
+      const pool = seedPool(TestHelpers.MockDb.createMockDb(), market, 3000);
+      const { mockDb, reserveId } = seedReserve(pool, {
+        asset: ADDRESSES.assetA,
+        pool: market,
+        aToken: ADDRESSES.aTokenA,
+        vToken: ADDRESSES.vTokenA,
+        priceE8: 200000000n,
+        timestamp: 3000,
+      });
+      const event = TestHelpers.VariableDebtToken.Mint.createMockEvent({
+        caller: ADDRESSES.user,
+        onBehalfOf: ADDRESSES.user,
+        value: 31n,
+        balanceIncrease: 0n,
+        index: (101n * RAY) / 100n,
+        ...createEventDataFactory()(height, 3001, ADDRESSES.vTokenA),
+      });
+      const result = await TestHelpers.VariableDebtToken.Mint.processEvent({ event, mockDb });
+      assert.equal(
+        result.entities.UserReserve.get(`${ADDRESSES.user}-${reserveId}`)?.scaledDebt,
+        expected
+      );
+    }
+  });
+}
+
+test('treasury accrual keeps the eligible share value at each checkpoint', async () => {
+  const { mockDb: seeded, reserveId } = seedActiveMarket();
+  const eventData = createEventDataFactory();
+  const treasury = '0x00000000000000000000000000000000000000aa';
+  let mockDb = seeded.entities.ATokenTreasury.set({
+    id: ADDRESSES.aTokenA,
+    treasury,
+    poolContract: ADDRESSES.pool,
+    updatedAt: TIDE_9_START,
+  });
+  const mint = async (caller: string, value: bigint, index: bigint, day: number) => {
+    const reserve = mockDb.entities.Reserve.get(reserveId);
+    assert.ok(reserve);
+    mockDb = mockDb.entities.Reserve.set({ ...reserve, liquidityIndex: index });
+    const event = TestHelpers.AToken.Mint.createMockEvent({
+      caller,
+      onBehalfOf: treasury,
+      value,
+      balanceIncrease: 0n,
+      index,
+      ...eventData(TIDE_9_BLOCK + day, TIDE_9_START + day * SECONDS_PER_DAY, ADDRESSES.aTokenA),
+    });
+    mockDb = await TestHelpers.AToken.Mint.processEvent({ event, mockDb });
+  };
+  await mint(ADDRESSES.user, 6n, ROUNDING_INDEX, 0);
+  await mint(ADDRESSES.pool, 1n, ROUNDING_INDEX, 0);
+  const position = mockDb.entities.UserReserve.get(`${treasury}-${reserveId}`);
+  assert.equal(position?.scaledATokenBalance, 6n);
+  assert.equal(position?.scaledTreasuryFees, 1n);
+  const checkpoint = () => mockDb.entities.UserReservePoints.get(`${treasury}:${reserveId}`);
+  assert.equal(checkpoint()?.lastDepositTokens, 7e-6);
+  assert.equal(checkpoint()?.lastDepositUsd, 14e-6);
+  const day = Math.floor(TIDE_9_START / SECONDS_PER_DAY);
+  const highwater = (offset: number, epoch = 9) =>
+    mockDb.entities.UserDailyActivity.get(`${treasury}:${epoch}:${day + offset}`)
+      ?.dailySupplyUsdHighwater;
+
+  // Five ordinary shares at 1.2 are worth six, even with one fee share.
+  await mint(treasury, 0n, ROUNDING_INDEX, 1);
+  const earned = (12n * DEFAULT_DEPOSIT_RATE_BPS * POINTS_SCALE) / (UNIT * BASIS_POINTS);
+  assert.equal(highwater(1), 12e-6);
+  assert.equal(checkpoint()?.depositPoints, earned);
+  // A higher index affects today's high-water mark, not yesterday's earnings.
+  await mint(treasury, 0n, 2n * RAY, 2);
+  assert.equal(highwater(2), 20e-6);
+  assert.equal(checkpoint()?.depositPoints, 2n * earned);
+  assert.equal(checkpoint()?.lastDepositTokens, 12e-6);
+  assert.equal(checkpoint()?.lastEligibleDepositRaw, 10n);
+
+  // After the epoch closes the reserve has already advanced. A missing
+  // end-of-epoch snapshot must not reprice the last eligible checkpoint.
+  const epoch = mockDb.entities.LeaderboardEpoch.get('9');
+  const reserve = mockDb.entities.Reserve.get(reserveId);
+  assert.ok(epoch && reserve);
+  const endTime = TIDE_9_START + 2 * SECONDS_PER_DAY + 3600;
+  mockDb = mockDb.entities.LeaderboardState.set({
+    id: 'current',
+    currentEpochNumber: 9n,
+    isActive: false,
+  });
+  mockDb = mockDb.entities.LeaderboardEpoch.set({ ...epoch, isActive: false, endTime });
+  mockDb = mockDb.entities.Reserve.set({ ...reserve, lastUpdateTimestamp: endTime + 1 });
+  await mint(treasury, 0n, 3n * RAY, 3);
+  assert.equal(highwater(3, 0), 20e-6);
+  assert.equal(
+    checkpoint()?.depositPoints,
+    2n * earned + (20n * DEFAULT_DEPOSIT_RATE_BPS * POINTS_SCALE) / (UNIT * BASIS_POINTS * 24n)
+  );
+  assert.equal(checkpoint()?.lastEligibleDepositRaw, 15n);
+});
+
+test('a configuration change after epoch end preserves mixed deposits without a saved eligible balance', async () => {
+  const { mockDb: seeded, reserveId } = seedActiveMarket();
+  const eventData = createEventDataFactory();
+  const reserve = seeded.entities.Reserve.get(reserveId);
+  const epoch = seeded.entities.LeaderboardEpoch.get('9');
+  assert.ok(reserve && epoch);
+  let mockDb = seeded.entities.Reserve.set({
+    ...reserve,
+    isListed: true,
+    liquidityIndex: ROUNDING_INDEX,
+  });
+  const mint = TestHelpers.AToken.Mint.createMockEvent({
+    caller: ADDRESSES.user,
+    onBehalfOf: ADDRESSES.user,
+    value: 7n,
+    index: ROUNDING_INDEX,
+    ...eventData(TIDE_9_BLOCK, TIDE_9_START, ADDRESSES.aTokenA),
+  });
+  mockDb = await TestHelpers.AToken.Mint.processEvent({ event: mint, mockDb });
+
+  // Model an older prefill image. Five ordinary shares and one fee share are
+  // known from token logs, but only the full balance is in the checkpoint.
+  const position = mockDb.entities.UserReserve.get(`${ADDRESSES.user}-${reserveId}`);
+  assert.equal(position?.scaledATokenBalance, 6n);
+  mockDb = mockDb.entities.UserReserve.set({ ...position, scaledTreasuryFees: 1n });
+  const checkpoint = () => mockDb.entities.UserReservePoints.get(`${ADDRESSES.user}:${reserveId}`);
+  assert.equal(checkpoint()?.lastDepositTokens, 7e-6);
+  assert.equal(checkpoint()?.lastEligibleDepositRaw, undefined);
+  const endTime = TIDE_9_START + SECONDS_PER_DAY;
+  mockDb = mockDb.entities.LeaderboardState.set({
+    id: 'current',
+    currentEpochNumber: 9n,
+    isActive: false,
+  });
+  mockDb = mockDb.entities.LeaderboardEpoch.set({ ...epoch, isActive: false, endTime });
+
+  const borrowing = TestHelpers.PoolConfigurator.ReserveBorrowing.createMockEvent({
+    asset: ADDRESSES.assetA,
+    enabled: false,
+    ...eventData(TIDE_9_BLOCK + 1, endTime + 1, ADDRESSES.pool),
+  });
+  mockDb = await TestHelpers.PoolConfigurator.ReserveBorrowing.processEvent({
+    event: borrowing,
+    mockDb,
+  });
+  const update = TestHelpers.Pool.ReserveDataUpdated.createMockEvent({
+    reserve: ADDRESSES.assetA,
+    liquidityIndex: 2n * RAY,
+    variableBorrowIndex: RAY,
+    ...eventData(TIDE_9_BLOCK + 2, endTime + 2, ADDRESSES.pool),
+  });
+  mockDb = await TestHelpers.Pool.ReserveDataUpdated.processEvent({ event: update, mockDb });
+  const settle = TestHelpers.AToken.Mint.createMockEvent({
+    caller: ADDRESSES.user,
+    onBehalfOf: ADDRESSES.user,
+    value: 0n,
+    index: 2n * RAY,
+    ...eventData(TIDE_9_BLOCK + 3, endTime + 3600, ADDRESSES.aTokenA),
+  });
+  mockDb = await TestHelpers.AToken.Mint.processEvent({ event: settle, mockDb });
+  // One day at 5 × 1.2 units and $2, before the index rose to 2.
+  const earned = (12n * DEFAULT_DEPOSIT_RATE_BPS * POINTS_SCALE) / (UNIT * BASIS_POINTS);
+  assert.equal(checkpoint()?.depositPoints, earned);
+  assert.equal(mockDb.entities.UserEpochStats.get(`${ADDRESSES.user}:9`)?.depositPoints, earned);
+  const day = Math.floor((endTime + 3600) / SECONDS_PER_DAY);
+  assert.equal(
+    mockDb.entities.UserDailyActivity.get(`${ADDRESSES.user}:0:${day}`)?.dailySupplyUsdHighwater,
+    12e-6
+  );
+  assert.equal(checkpoint()?.lastEligibleDepositRaw, 10n);
+});
+
+test('an interest-only debt mint leaves no pending borrow or cash movement', async () => {
+  const { mockDb, reserveId } = seedActiveMarket(100n);
+  const event = TestHelpers.VariableDebtToken.Mint.createMockEvent({
+    caller: ADDRESSES.user,
+    onBehalfOf: ADDRESSES.user,
+    value: 1n,
+    balanceIncrease: 1n,
+    index: ROUNDING_INDEX,
+    ...createEventDataFactory()(TIDE_9_BLOCK, TIDE_9_START, ADDRESSES.vTokenA),
+  });
+  const result = await TestHelpers.VariableDebtToken.Mint.processEvent({ event, mockDb });
+  assert.deepEqual(result.entities.PendingReserveCash.getAll(), []);
+  assert.equal(result.entities.Reserve.get(reserveId)?.lifetimeBorrows, 0n);
+  assert.equal(result.entities.Reserve.get(reserveId)?.availableLiquidity, 100n);
+});
+
+test('liquidation in one reserve keeps both cash legs', async () => {
+  for (const receiveAToken of [false, true]) {
+    const { mockDb, reserveId } = seedActiveMarket(100n);
+    const event = TestHelpers.Pool.LiquidationCall.createMockEvent({
+      user: ADDRESSES.user,
+      liquidator: ADDRESSES.pool,
+      collateralAsset: ADDRESSES.assetA,
+      debtAsset: ADDRESSES.assetA,
+      liquidatedCollateralAmount: 11n,
+      debtToCover: 5n,
+      receiveAToken,
+      ...createEventDataFactory()(TIDE_9_BLOCK, TIDE_9_START, ADDRESSES.pool),
+    });
+    const result = await TestHelpers.Pool.LiquidationCall.processEvent({ event, mockDb });
+    const reserve = result.entities.Reserve.get(reserveId);
+    assert.equal(reserve?.lifetimeRepayments, 5n);
+    assert.equal(reserve?.lifetimeLiquidated, 11n);
+    assert.equal(reserve?.availableLiquidity, receiveAToken ? 105n : 94n);
+    assert.equal(
+      result.entities.ProtocolStats.get('1')?.availableE8,
+      receiveAToken ? 21000n : 18800n
+    );
+  }
 });

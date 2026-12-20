@@ -62,30 +62,22 @@ import type {
   LeaderboardEpoch,
   LeaderboardState,
   PriceOracleAsset,
-  UserReserve,
-  handlerContext,
-} from '../../generated';
+  Reserve,
+  EvmOnEventContext as handlerContext,
+} from 'envio';
+
+// ESM resolves the shared and LP bindings before any event handler runs.
+// Keep calls inside handlers so neither module reads the other during initialization.
+import {
+  applyStaticLPPoolCutover,
+  preloadStaticLPPoolFreezeProjection,
+  settleUserLPPositions,
+} from './lp';
+import { freezeLPGrowthForEpoch } from './lpGrowth';
 
 const HOURS_PER_DAY_BI = BigInt(SECONDS_PER_DAY / 3600);
 const E8_DIVISOR = 1e8;
 const VP_DECIMALS = 1e18;
-
-let lpModulePromise: Promise<typeof import('./lp')> | undefined;
-let lpGrowthModulePromise: Promise<typeof import('./lpGrowth')> | undefined;
-
-// The lp and lpGrowth modules import from this one, so they are required lazily, inside the
-// call, to break the cycle. An explicit `require` is exactly what `module: commonjs` used to
-// emit for a dynamic `import()` here; under `module: node16` an `import()` in a CommonJS file
-// is preserved as a real ESM import, which ts-node's CommonJS hook never sees.
-function loadLPModule(): Promise<typeof import('./lp')> {
-  lpModulePromise ??= Promise.resolve(require('./lp') as typeof import('./lp'));
-  return lpModulePromise;
-}
-
-function loadLPGrowthModule(): Promise<typeof import('./lpGrowth')> {
-  lpGrowthModulePromise ??= Promise.resolve(require('./lpGrowth') as typeof import('./lpGrowth'));
-  return lpGrowthModulePromise;
-}
 
 // ============================================
 // Block-scoped read cache for global singletons
@@ -659,7 +651,6 @@ export async function recordProtocolTransaction(
     ensureBlockCache(context, blockNumber);
     await prefillHistoricEpochsIfNeeded(context, timestamp);
     await bootstrapLeaderboardIfNeeded(context, timestamp);
-    const { applyStaticLPPoolCutover } = await loadLPModule();
     await applyStaticLPPoolCutover(context, timestamp, blockNumber);
   }
 
@@ -669,7 +660,6 @@ export async function recordProtocolTransaction(
     blockNumber
   );
   if (isPreload(context) && transitionProjection.closedEpochNumbers.length > 0) {
-    const { preloadStaticLPPoolFreezeProjection } = await loadLPModule();
     await preloadStaticLPPoolFreezeProjection(context, transitionProjection.closedEpochNumbers);
   }
   let ps = await getOrCreateProtocolStats(context, timestamp);
@@ -775,7 +765,6 @@ async function freezeLPForEpochEnd(
   // keeper-settled in that Tide.
   await settleAllLPHolders(context, endTime);
 
-  const { freezeLPGrowthForEpoch } = await loadLPGrowthModule();
   await freezeLPGrowthForEpoch(context, epochNumber, endTime);
 }
 
@@ -817,7 +806,6 @@ export async function settleAllLPHolders(
   }
   if (holders.size === 0) return;
 
-  const { settleUserLPPositions } = await loadLPModule();
   for (const holder of [...holders].sort()) {
     await settleUserLPPositions(context, holder, timestamp);
   }
@@ -1072,6 +1060,16 @@ export async function updateUserTokenList(
     tokenIds,
     lastUpdate: timestamp,
   });
+}
+
+export type ReserveCashAction = 'supply' | 'borrow' | 'repayment';
+
+export function pendingReserveCashId(
+  txHash: string,
+  reserveId: string,
+  action: ReserveCashAction
+): string {
+  return `${txHash}:${reserveId}:${action}`;
 }
 
 export function pendingATokenDebitId(txHash: string, holder: string, reserveId: string): string {
@@ -2100,6 +2098,7 @@ export async function getOrCreateUserReservePoints(
       lastDepositIndex: 0,
       lastBorrowIndex: 0,
       lastDepositTokens: 0,
+      lastEligibleDepositRaw: undefined,
       lastBorrowTokens: 0,
       depositPoints: 0n,
       borrowPoints: 0n,
@@ -2561,6 +2560,73 @@ export function getReserveNormalizedVariableDebt(
   return rayMul(cumulated, reserve.variableBorrowIndex);
 }
 
+// Preserve the last index available at epoch end before either a Pool update
+// or a configurator event advances the reserve's timestamp past it.
+export async function maybeStoreEpochEndReserveSnapshot(
+  context: handlerContext,
+  reserve: Reserve,
+  timestamp: number,
+  { updatesIndices = false }: { updatesIndices?: boolean } = {}
+): Promise<void> {
+  const reserveId = reserve.id;
+  const state = await context.LeaderboardState.get('current');
+  if (!state || state.currentEpochNumber === 0n || state.isActive) {
+    return;
+  }
+
+  const epoch = await context.LeaderboardEpoch.get(state.currentEpochNumber.toString());
+  if (!epoch || epoch.endTime === undefined) return;
+
+  const epochEndTime = epoch.endTime;
+  // A rate update in the closing second supplies that second's indices. A
+  // configuration change supplies none, and re-listing even resets them to zero.
+  if (timestamp < epochEndTime || (timestamp === epochEndTime && updatesIndices)) return;
+  if (reserve.lastUpdateTimestamp > epochEndTime) return;
+
+  const snapshotId = `epochEnd:${state.currentEpochNumber.toString()}:${reserveId}`;
+  const existing = await context.ReserveParamsHistoryItem.get(snapshotId);
+  if (existing) return;
+
+  const liquidityIndexAtEnd = getReserveNormalizedIncome(reserve, epochEndTime);
+  const variableBorrowIndexAtEnd = getReserveNormalizedVariableDebt(reserve, epochEndTime);
+
+  // Snapshot reserve indices at epoch end for accurate gap settlements.
+  context.ReserveParamsHistoryItem.set({
+    id: snapshotId,
+    reserve_id: reserveId,
+    variableBorrowRate: reserve.variableBorrowRate,
+    variableBorrowIndex: variableBorrowIndexAtEnd,
+    utilizationRate: reserve.utilizationRate,
+    liquidityIndex: liquidityIndexAtEnd,
+    liquidityRate: reserve.liquidityRate,
+    totalLiquidity: reserve.totalLiquidity,
+    totalATokenSupply: reserve.totalATokenSupply,
+    totalLiquidityAsCollateral: reserve.totalLiquidityAsCollateral,
+    availableLiquidity: reserve.availableLiquidity,
+    priceInEth: reserve.priceInUsdE8,
+    priceInUsd: reserve.priceInUsd,
+    timestamp: epochEndTime,
+    accruedToTreasury: reserve.accruedToTreasury,
+    totalScaledDebt: reserve.totalScaledDebt,
+    totalCurrentDebt: reserve.totalCurrentDebt,
+    lifetimeScaledDebt: reserve.lifetimeScaledDebt,
+    lifetimeCurrentDebt: reserve.lifetimeCurrentDebt,
+    lifetimeLiquidity: reserve.lifetimeLiquidity,
+    lifetimeRepayments: reserve.lifetimeRepayments,
+    lifetimeWithdrawals: reserve.lifetimeWithdrawals,
+    lifetimeBorrows: reserve.lifetimeBorrows,
+    lifetimeLiquidated: reserve.lifetimeLiquidated,
+    lifetimeFlashLoans: reserve.lifetimeFlashLoans,
+    lifetimeFlashLoanPremium: reserve.lifetimeFlashLoanPremium,
+    lifetimeFlashLoanLPPremium: reserve.lifetimeFlashLoanLPPremium,
+    lifetimeFlashLoanProtocolPremium: reserve.lifetimeFlashLoanProtocolPremium,
+    lifetimeReserveFactorAccrued: reserve.lifetimeReserveFactorAccrued,
+    lifetimePortalLPFee: reserve.lifetimePortalLPFee,
+    lifetimePortalProtocolFee: reserve.lifetimePortalProtocolFee,
+    lifetimeSuppliersInterestEarned: reserve.lifetimeSuppliersInterestEarned,
+  });
+}
+
 type IndexOverride = {
   liquidityIndex: bigint;
   variableBorrowIndex: bigint;
@@ -2601,6 +2667,7 @@ export function getCurrentBalancesFromScaled(
   },
   userReserve: {
     scaledATokenBalance: bigint;
+    scaledTreasuryFees?: bigint;
     scaledDebt: bigint;
     currentATokenBalance: bigint;
     currentDebt: bigint;
@@ -2608,26 +2675,19 @@ export function getCurrentBalancesFromScaled(
   timestamp: number,
   indexOverride?: IndexOverride,
   directional = false
-): { supply: bigint; debt: bigint } {
-  if (timestamp < reserve.lastUpdateTimestamp && !indexOverride) {
-    return {
-      supply: userReserve.currentATokenBalance,
-      debt: userReserve.currentDebt,
-    };
-  }
-
-  const liquidityIndex =
-    indexOverride?.liquidityIndex ?? getReserveNormalizedIncome(reserve, timestamp);
-  const variableBorrowIndex =
-    indexOverride?.variableBorrowIndex ?? getReserveNormalizedVariableDebt(reserve, timestamp);
+): { supply: bigint; debt: bigint; eligibleSupply: bigint | undefined } {
+  const historical = timestamp < reserve.lastUpdateTimestamp && !indexOverride;
+  const liquidityIndex = historical
+    ? 0n
+    : (indexOverride?.liquidityIndex ?? getReserveNormalizedIncome(reserve, timestamp));
+  const variableBorrowIndex = historical
+    ? 0n
+    : (indexOverride?.variableBorrowIndex ?? getReserveNormalizedVariableDebt(reserve, timestamp));
+  const rounding = directional ? 'floor' : 'half-up';
 
   const supply =
     userReserve.scaledATokenBalance > 0n && liquidityIndex > 0n
-      ? tokenBalance(
-          userReserve.scaledATokenBalance,
-          liquidityIndex,
-          directional ? 'floor' : 'half-up'
-        )
+      ? tokenBalance(userReserve.scaledATokenBalance, liquidityIndex, rounding)
       : userReserve.currentATokenBalance;
 
   const debt =
@@ -2635,7 +2695,18 @@ export function getCurrentBalancesFromScaled(
       ? tokenBalance(userReserve.scaledDebt, variableBorrowIndex, directional ? 'ceil' : 'half-up')
       : userReserve.currentDebt;
 
-  return { supply, debt };
+  // Rounding the full balance first would also prorate its rounding error.
+  // For a missing historical index the caller can use the saved checkpoint.
+  const fees = userReserve.scaledTreasuryFees;
+  let eligibleSupply: bigint | undefined = supply;
+  if (fees) {
+    const ordinary = userReserve.scaledATokenBalance - fees;
+    if (ordinary <= 0n) eligibleSupply = 0n;
+    else
+      eligibleSupply =
+        liquidityIndex > 0n ? tokenBalance(ordinary, liquidityIndex, rounding) : undefined;
+  }
+  return { supply, debt, eligibleSupply };
 }
 
 export async function updatePriceOracleIndex(
@@ -2712,15 +2783,6 @@ type AccrueOptions = {
   combinedMultiplierBps?: bigint;
 };
 
-// Keep full balances in the API. Between balance changes, fees and deposits
-// grow at the same index, so their scaled shares apply to either checkpoint.
-function eligibleDeposit(amount: bigint, position: UserReserve): bigint {
-  const { scaledATokenBalance, scaledTreasuryFees } = position;
-  if (!scaledTreasuryFees) return amount;
-  if (scaledTreasuryFees >= scaledATokenBalance) return 0n;
-  return (amount * (scaledATokenBalance - scaledTreasuryFees)) / scaledATokenBalance;
-}
-
 export async function accruePointsForUserReserve(
   context: handlerContext,
   userId: string,
@@ -2778,7 +2840,11 @@ export async function accruePointsForUserReserve(
           reserve.lastUpdateTimestamp
         )
       : undefined;
-  const { supply: currentSupplyBI, debt: currentBorrowBI } = getCurrentBalancesFromScaled(
+  const {
+    supply: currentSupplyBI,
+    eligibleSupply,
+    debt: currentBorrowBI,
+  } = getCurrentBalancesFromScaled(
     reserve,
     userReserve,
     balanceTimestamp,
@@ -2891,10 +2957,14 @@ export async function accruePointsForUserReserve(
     return BigInt(Math.floor(tokens * scale));
   };
 
-  const depositTokensScaledForAccrual = eligibleDeposit(
-    useEpochBaseline ? currentSupplyBI : toScaledTokens(urp.lastDepositTokens, reserve.decimals),
-    userReserve
-  );
+  // The public token and USD fields always include fees. Persist an exact
+  // checkpoint for mixed positions so a later index cannot reprice accrual.
+  const eligibleDepositRaw = eligibleSupply ?? urp.lastEligibleDepositRaw ?? 0n;
+  const depositTokensScaledForAccrual = useEpochBaseline
+    ? eligibleDepositRaw
+    : userReserve.scaledTreasuryFees
+      ? (urp.lastEligibleDepositRaw ?? eligibleDepositRaw)
+      : toScaledTokens(urp.lastDepositTokens, reserve.decimals);
   const borrowTokensScaledForAccrual = useEpochBaseline
     ? currentBorrowBI
     : toScaledTokens(urp.lastBorrowTokens, reserve.decimals);
@@ -2956,6 +3026,7 @@ export async function accruePointsForUserReserve(
     depositPoints: urp.depositPoints + depositPointsScaled,
     borrowPoints: urp.borrowPoints + borrowPointsScaled,
     lastDepositTokens: currentDepositTokens,
+    lastEligibleDepositRaw: userReserve.scaledTreasuryFees ? eligibleDepositRaw : undefined,
     lastBorrowTokens: currentBorrowTokens,
     lastDepositUsd: currentDepositUsd,
     lastBorrowUsd: currentBorrowUsd,
@@ -3131,7 +3202,6 @@ export async function settlePointsForUser(
       : timestamp;
 
   if (!options?.skipLPSync) {
-    const { settleUserLPPositions } = await loadLPModule();
     await settleUserLPPositions(context, normalizedUserId, timestamp, blockNumber);
   }
   const vpState = await refreshUserVotingPowerState(context, normalizedUserId, timestamp);
@@ -3186,7 +3256,11 @@ export async function settlePointsForUser(
               reserve.lastUpdateTimestamp
             )
           : undefined;
-      const { supply: currentSupplyBI, debt: currentDebtBI } = getCurrentBalancesFromScaled(
+      const {
+        supply: currentSupplyBI,
+        eligibleSupply,
+        debt: currentDebtBI,
+      } = getCurrentBalancesFromScaled(
         reserve,
         userReserve,
         balanceTimestamp,
@@ -3221,7 +3295,10 @@ export async function settlePointsForUser(
 
       const priceUsd = Number(priceOracleAsset.priceInEth) / E8_DIVISOR;
       const supplyTokens = toDecimal(
-        eligibleDeposit(currentSupplyBI, userReserve),
+        eligibleSupply ??
+          (await context.UserReservePoints.get(`${normalizedUserId}:${userReserveId}`))
+            ?.lastEligibleDepositRaw ??
+          0n,
         reserve.decimals
       );
       const borrowTokens = toDecimal(currentDebtBI, reserve.decimals);

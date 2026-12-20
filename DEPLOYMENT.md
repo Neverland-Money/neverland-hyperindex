@@ -3,68 +3,53 @@
 How to deploy the Neverland HyperIndex indexer. Written for both humans and agents operating the
 production host.
 
-Runtime is Node **22.18.0** (`.nvmrc`), package manager **pnpm 10**, envio **2.32.12**, chain
+Runtime is Node **26.15.1** (`.nvmrc`), package manager **pnpm 10**, Envio **3.21.0**, chain
 **Monad mainnet (143)**.
 
 ---
 
-## TL;DR
+## Choose a deployment path
 
-```bash
-git pull
-cp .env.production .env        # first time only, then fill in the real secrets
-pnpm run prod:up               # or prod:up:tunnel to also expose the Cloudflare tunnel
-pnpm run prod:progress         # verify it is advancing
-```
+- **Existing V2 installation** — follow the [isolated V3 migration](#migrate-from-v2-to-v3).
+  Leave the serving checkout, database and Hasura metadata intact.
+- **Empty installation** — use the [first-time setup](#first-time).
+- **Blue/green V3 installation** — use `bluegreen.sh` in `neverland-hyperindex-ops`.
+  It renders `docker-compose.color.yml` for each color. `prod:update` cannot
+  recreate `indexer-blue` or `indexer-green`. Meet the
+  [ops image prerequisite](#ops-image-prerequisite) first.
+- **Standalone V3 installation** — use the [routine update](#routine-v3-update)
+  only if the schema, stored data and service configuration remain compatible.
 
-The container itself runs `pnpm install --frozen-lockfile && pnpm run codegen && pnpm run start`.
+The indexer container uses `node:26.15.1-trixie-slim`. Envio's native addon needs glibc, so
+Alpine (musl) images fail at codegen. The container installs `curl` for the healthcheck and the
+ops scripts, then runs `pnpm install --frozen-lockfile && pnpm run codegen && pnpm run start`.
 **There is no manual patch step and no build step** — see below.
+
+### Ops image prerequisite
+
+`bluegreen.sh` renders each color from `compose.tmpl.yml` in `neverland-hyperindex-ops`. Before
+any V2 migration or V3 update through `bluegreen.sh`, the indexer service there must use the
+glibc image `node:26.15.1-trixie-slim` and install `curl` with `apt-get`, as
+`docker-compose.prod.yml` does. An Alpine image fails at codegen; see
+[troubleshooting](#6-troubleshooting).
 
 ---
 
-## 1. The envio patch — automatic, but the file must be committed
+## 1. Native head batching
 
-This repo patches `envio@2.32.12` to add `ENVIO_HEAD_DEBOUNCE_MS` (see
-[docs/head-debounce-tiers.md](docs/head-debounce-tiers.md)). The patch is declared in
-`pnpm-workspace.yaml`:
+On Monad (chain 143), `config.yaml` sets [`block_throttle: 10`](https://docs.envio.dev/docs/HyperIndex/configuration-file#block-throttle).
+At head Envio waits for ten new blocks before fetching. A fixed `end_block` lets the
+last partial batch through. Historical requests may span many more blocks. Head
+latency depends on block time and the threshold. Neither blocks per second nor
+requests per minute have a hard cap.
 
-```yaml
-patchedDependencies:
-  envio@2.32.12: patches/envio@2.32.12.patch
-```
-
-**Applying it requires no action.** `pnpm install --frozen-lockfile` materializes the patched
-package, and the `pnpm run codegen` that follows compiles it in. A normal deploy picks it up.
-
-**But three files MUST be committed and present in the checkout:**
-
-| file                          | if missing                                                |
-| ----------------------------- | --------------------------------------------------------- |
-| `patches/envio@2.32.12.patch` | `pnpm install --frozen-lockfile` **exits 254** (`ENOENT`) |
-| `pnpm-lock.yaml`              | frozen-lockfile mismatch, install fails                   |
-| `pnpm-workspace.yaml`         | patch silently not applied; indexer runs at ~170 RPM      |
-
-The first case is a hard failure, verified: the container will crash-loop on start, not fall back
-to unpatched envio. If you see `ENOENT ... patches/envio@2.32.12.patch` in `pnpm run
-prod:logs:indexer`, the checkout is missing the patch file.
-
-### Verifying the patch is live
-
-```bash
-docker exec neverland-indexer sh -c \
-  'grep -c ENVIO_HEAD_DEBOUNCE_MS $(readlink -f /app/generated/node_modules/envio)/src/sources/SourceManager.res.js'
-# expect: 1
-```
-
-`0` means the running indexer is stock envio and will burn ~170 RPM.
-
-### If you ever modify the patch
-
-It targets `src/sources/SourceManager.res` — the **ReScript source**, not the compiled
-`.res.js`. `envio` is a `bs-dependency`, so `envio start` runs codegen and recompiles the source
-over any `.res.js` edit, silently reverting it. Always `pnpm patch envio@2.32.12`, edit the
-`.res`, `pnpm patch-commit`, then run `pnpm run codegen` once and confirm the marker survived
-into the `.res.js`.
+The V2 time debounce and the earlier V3.9 time debounce and block quantization
+patch are retired. Native batching covers their request-reduction purpose without
+rounding the reported height or starting a timer. In a local synthetic RPC replay,
+stock V3.21 fetched blocks 1–300, held at heights 301, 305 and 309, fetched 301–310,
+and then flushed 311–315. With throttling off it issued nine follow-up log queries
+instead of two. Both runs wrote all 315 rows. This experiment measures RPC query
+behavior only. Use `pnpm run prod:progress` to monitor actual HyperSync requests.
 
 ---
 
@@ -100,10 +85,8 @@ For Tide 9 and later, keep `nextTideStartTime` in every Tide file and `lastTide`
 in the matching snapshot. The loader and verifier reject a missing cutoff.
 The original Tide 1–8 files still work with the existing date overrides.
 
-`PREFILL_DATA_DIR` is pinned to an absolute path because `envio start` runs the indexer from the
-`generated/` subproject, so the process cwd is `/app/generated`; a bare relative `data` would
-resolve to `/app/generated/data` and silently prefill nothing. **Do not set it to an empty
-string** — empty is not nullish and would override the default.
+Compose mounts the repository at `/app` and sets `PREFILL_DATA_DIR=/app/data` to keep
+the path independent of the working directory. Keep it nonempty.
 
 ### Without prefill — full recompute
 
@@ -188,30 +171,46 @@ Copy `.env.production` to `.env` and fill in secrets. Only `environment:` entrie
 | `HASURA_ADMIN_SECRET`         | *(secret)*       |                                          |
 | `PREFILL_HISTORIC_EPOCHS`     | `true`           | default; see above                       |
 | `PREFILL_DATA_DIR`            | `/app/data`      | absolute, never empty                    |
-| `ENVIO_HEAD_DEBOUNCE_MS`      | `3000`           | **compose defaults to 0 — must be set**  |
 | `ENVIO_ENABLE_EXTERNAL_CALLS` | `false`          | handlers are event-only; do not enable   |
 | `ENVIO_ENABLE_ETH_CALLS`      | `false`          | Monad nodes cannot serve archive state   |
 | `LOG_LEVEL`                   | `info`           |                                          |
 | `METRICS_PORT`                | `9090`           | bound to 127.0.0.1 only                  |
 
-### `ENVIO_HEAD_DEBOUNCE_MS` — read this
-
-The compose fallback is `0`, which is **stock envio behaviour: ~170 RPM, i.e. 1.7x a 100 RPM
-plan, permanently in overage.** An existing server `.env` predating this change has no such line
-and will resolve to 0. Add it explicitly.
-
-| tier         | value   | median RPM | p95 RPM | head lag |
-| ------------ | ------- | ---------- | ------- | -------- |
-| **best**     | `3000`  | ~46        | ~81     | ~1.5 s   |
-| moderate     | `10000` | ~11        | ~15     | ~4.7 s   |
-| light        | `20000` | ~9         | ~12     | ~9.2 s   |
-
-Backfill is unaffected by this setting — it only applies once caught up to head. Full measurement
-methodology in [docs/head-debounce-tiers.md](docs/head-debounce-tiers.md).
-
 ---
 
 ## 4. Deploy
+
+### Migrate from V2 to V3
+
+The indexer mounts its checkout at `/app`. Pulling V3 into the serving V2
+checkout would start V3 against V2 storage on the next restart. Keep V2 serving.
+Do not use `prod:deploy`, `prod:up`, `prod:update`, `prod:restart:indexer`,
+`prod:upgrade` or `prod:resync` on that stack for this migration.
+
+1. In `neverland-hyperindex-ops`, confirm the live origin and identify the idle
+   color. Verify that each color already has its own checkout in
+   `/opt/neverland/apps/indexer-<color>`. The script updates the idle checkout.
+   Each color has its own Compose project, Postgres volume and Hasura instance,
+   with metadata stored in that color's database. Confirm the
+   [ops image prerequisite](#ops-image-prerequisite).
+2. Use `bluegreen.sh deploy <v3-ref> --expect <idle-color>` without
+   `--auto-flip`. Check the target before confirming. This resets the idle
+   color's volume. Replay from the configured start blocks with
+   `PREFILL_HISTORIC_EPOCHS=true`.
+3. Wait for the candidate to reach head and pass `bluegreen.sh validate`.
+   Check the [expected changes and SQL invariants](#treasury-balances) below.
+   At a common block, reconcile the lending and points differences and verify
+   frozen Tide scores. Check the candidate's GraphQL queries before switching.
+4. Switch traffic only after validation passes and all differences are explained.
+   Keep the V2 color available for [rollback](#rollback).
+
+### Rollback
+
+Keep the previous color and its database intact until validation is complete.
+To roll back, switch traffic to that color. Never cold-rebuild the previous
+version from the new prefill files. Its reader lacks the Tide 12 cutoff and
+would restore at Tide 11 end + 1, before the settlement gap closes. It also
+passes the new numeric arrays as strings where the handlers require BigInts.
 
 ### Treasury balances
 
@@ -220,8 +219,14 @@ idle color from the configured start blocks with historical prefill enabled. A r
 alone leaves the missing credits in the database. Keep the active color serving until
 the candidate catches up and passes the usual `neverland-hyperindex-ops` validation.
 
-For this release, pass the following expected changes to `bluegreen.sh validate`
-in `neverland-hyperindex-ops`. The default tolerance for undeclared tables is five rows.
+`bluegreen.sh validate` compares table row counts with a default tolerance of
+five rows for live activity. It cannot detect value changes under the same IDs.
+Against V2 at `be68ba2`, use `--expect-change none`. At block 132,060,000 all
+shared table counts matched, including the 15 changed `Reserve` rows and 214
+corrected `User` counters. The new `PendingReserveCash` table must be empty.
+
+If the serving version predates the treasury balance fix in #19, the following
+tables can also change in size. Declare these exceptions only for that upgrade.
 
 ```text
 --expect-change ATokenBalanceHistoryItem,UserReserve,UserReservePoints,RedeemUnderlying,ReserveTx
@@ -240,9 +245,17 @@ Only `Pool.Repay` contributes to daily repayment volume and bonuses. Liquidation
 still reduce the borrower's debt. For spot checks of a full repayment after the
 lending core upgrade, confirm that both the scaled debt and open reserve count
 reflect the closure. A genuine one-unit loan must remain open.
-`PendingATokenDebit` is a new table. Every row should clear in the same transaction.
+`PendingATokenDebit` and `PendingReserveCash` link token logs to the corresponding
+Pool actions. Each row should clear in the same transaction.
 `PendingGatewayWithdrawal.scaledAmount` stores the shares sent to the gateway.
-All six counts below should be zero on the candidate at a complete block.
+`UserReservePoints.lastEligibleDepositRaw` is nullable so the current prefill
+files still load. Mixed positions store eligible raw units separately from their
+full public token and USD balances. Keep the existing frozen files intact.
+Prefill counts each user’s open positions from `UserReserve.scaledDebt > 0`.
+The Tide 11 snapshot overstates this count for 214 users, so a restart alone
+cannot correct it. Check the last query below after a fresh replay.
+
+At a complete block all seven counts below should be zero.
 
 ```sql
 SELECT count(*) AS negative_positions FROM "UserReserve"
@@ -256,10 +269,11 @@ SELECT count(*) AS invalid_fee_balances FROM "UserReserve"
 WHERE "scaledTreasuryFees" < 0 OR "scaledTreasuryFees" > "scaledATokenBalance";
 
 SELECT count(*) AS negative_baselines FROM "UserReservePoints"
-WHERE "lastDepositTokens" < 0 OR "lastDepositUsd" < 0
+WHERE "lastDepositTokens" < 0 OR "lastDepositUsd" < 0 OR "lastEligibleDepositRaw" < 0
    OR "lastBorrowTokens" < 0 OR "lastBorrowUsd" < 0;
 
 SELECT count(*) AS unmatched_atoken_debits FROM "PendingATokenDebit";
+SELECT count(*) AS unmatched_reserve_cash FROM "PendingReserveCash";
 
 WITH debts AS (
   SELECT "user_id", count(*) AS open_reserves FROM "UserReserve"
@@ -322,22 +336,33 @@ published draw inputs and results.
 
 ### First time
 
+Use an empty installation. For an existing V2 stack, follow the
+[isolated migration](#migrate-from-v2-to-v3) instead.
+
 ```bash
 git clone <repo> && cd neverland-hyperindex
-cp .env.production .env && $EDITOR .env     # fill secrets, set ENVIO_HEAD_DEBOUNCE_MS=3000
+cp .env.production .env && $EDITOR .env     # fill secrets
 pnpm run prod:up                            # postgres + hasura + indexer
 pnpm run prod:up:tunnel                     # add the public Cloudflare tunnel
 ```
 
-### Update to a new commit
+### Routine V3 update
+
+Use this only for a standalone `docker-compose.prod.yml` stack that can reuse its
+V3 data without a replay. For other installations,
+[choose a deployment path](#choose-a-deployment-path).
 
 ```bash
-git pull
-pnpm run prod:restart:indexer   # re-runs install + codegen + start inside the container
+pnpm run prod:update
 ```
 
-Use `pnpm run prod:upgrade` (`zero-downtime-update.sh`) for the blue/green path when the schema
-is unchanged.
+This runs `git pull` and recreates only the `indexer` service. It applies changes
+to the image and environment while preserving named volumes. Use
+`prod:restart:indexer` only when the image and container settings, including
+values from `.env`, are unchanged.
+
+`pnpm run prod:upgrade` (`zero-downtime-update.sh`) swaps volumes and stops the
+serving stack. It cannot preserve a running V2 color for rollback.
 
 ### Full resync (destroys the database)
 
@@ -364,12 +389,11 @@ pnpm run prod:health             # hasura reachable from the indexer
 Checks that actually catch the failure modes seen in practice:
 
 ```bash
-# 1. patch live? (0 = stock envio, ~170 RPM)
-docker exec neverland-indexer sh -c \
-  'grep -c ENVIO_HEAD_DEBOUNCE_MS $(readlink -f /app/generated/node_modules/envio)/src/sources/SourceManager.res.js'
+# 1. Check the installed version (3.21.0).
+docker exec neverland-indexer pnpm list envio --depth 0
 
-# 2. debounce actually passed into the container?
-docker exec neverland-indexer sh -c 'echo $ENVIO_HEAD_DEBOUNCE_MS'    # expect 3000
+# 2. Check the chain 143 threshold (10).
+docker exec neverland-indexer grep -A3 'id: 143' /app/config.yaml
 
 # 3. Expect 34,806 frozen rows after the first indexed event of Tide 12.
 docker exec neverland-postgres psql -U postgres -d envio -tAc \
@@ -386,11 +410,11 @@ curl -s https://monad.hypersync.xyz/height
 
 | symptom | cause | fix |
 | ------- | ----- | --- |
-| indexer crash-loops, `ENOENT ... patches/envio@2.32.12.patch` | `patches/` not committed or not pulled | commit/pull the patch file |
-| RPM ~170, plan in overage | patch not applied, or `ENVIO_HEAD_DEBOUNCE_MS` unset/0 | run verify check 1 and 2 above |
+| High request volume | Catch-up, retries or small head batches | Check the version and threshold above, then inspect progress, errors and requests by method |
 | historic Tides show wrong points | ran with `PREFILL_HISTORIC_EPOCHS=false` | restore from backup, or resync with prefill on |
 | prefill silently did nothing | `PREFILL_DATA_DIR` relative or empty; `data/*.json.gz` missing | set `/app/data`, confirm artifacts present |
-| `apk add` / `pnpm install` fails in container | host network/DNS/MTU issue on the docker network | check the bridge network can reach the internet |
+| `apt-get` / `pnpm install` fails in container | host network/DNS/MTU issue on the docker network | check the bridge network can reach the internet |
+| codegen fails with `Error loading shared library ld-linux-x86-64.so.2` | Alpine (musl) image; Envio's addon needs glibc | use the Debian image from `docker-compose.prod.yml` |
 | Hasura unhealthy after resync | metadata references dropped tables | restart hasura after the indexer has created the schema |
 
 ---
@@ -402,7 +426,6 @@ curl -s https://monad.hypersync.xyz/height
 - Take `pnpm run prod:db:backup` before any destructive step.
 - Do not enable `ENVIO_ENABLE_EXTERNAL_CALLS` / `ENVIO_ENABLE_ETH_CALLS`. Monad full nodes cannot
   serve archive-style historic state; handler paths are event-only by design.
-- Do not edit files under `node_modules/` to change envio behaviour — codegen overwrites them.
-  Use `pnpm patch`.
+- Keep the Envio version and lockfile in sync. The current version runs without patches.
 - `ENVIO_KEEPER_FINAL_ONLY_FROM_EPOCH` stays disabled unless an operator approves a floor.
 - The indexer container mounts the repo at `/app`. Editing the checkout affects the next restart.

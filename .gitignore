@@ -85,6 +85,10 @@ dist-test
 
 # References and Agents
 skills-lock.json
+/.agents/skills/envio*
+/.agents/skills/indexer-*
+/.claude/skills/envio*
+/.claude/skills/indexer-*
 
 # Gatsby files
 .cache/

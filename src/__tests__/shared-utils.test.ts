@@ -51,7 +51,7 @@ import type {
   DustLockToken,
   LPPoolConfig,
   LPPoolRegistry,
-  leaderboardConfig as LeaderboardConfig,
+  LeaderboardConfig,
   LeaderboardEpoch,
   LeaderboardState,
   NFTMultiplierConfig,
@@ -73,9 +73,8 @@ import type {
   UserTokenList,
   UserVotingPowerHistory,
   VotingPowerTier,
-  handlerContext,
-} from '../../generated';
-
+  EvmOnEventContext as handlerContext,
+} from 'envio';
 type UserPointsMaybeEpochs = Omit<UserPoints, 'epochsParticipated' | 'lifetimeEpochsIncluded'> & {
   epochsParticipated?: bigint[];
   lifetimeEpochsIncluded?: bigint[];

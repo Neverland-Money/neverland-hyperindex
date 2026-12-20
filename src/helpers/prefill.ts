@@ -13,8 +13,9 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 
 import { EPOCH_DATES_OVERRIDES } from './constants';
+import { countOpenDebts } from './openDebt';
 
-import type { handlerContext, UserEpochStats } from '../../generated';
+import type { EvmOnEventContext as handlerContext, UserEpochStats } from 'envio';
 
 /** Read at call time, not module load, so a deployment (or a test) can flip it. */
 export function isPrefillEnabled(): boolean {
@@ -24,11 +25,8 @@ export function isPrefillEnabled(): boolean {
 /**
  * Where the tide files live. Overridable so a container can mount them elsewhere.
  *
- * `envio start` launches the indexer from the generated subproject, so the process cwd is
- * `<repo>/generated`, not `<repo>`. Resolving `data` against cwd alone would therefore point at
- * `<repo>/generated/data`, which does not exist, and prefill would silently load nothing. Fall
- * back to the parent directory so the repo's own `data/` is found either way. Under test
- * `PREFILL_DATA_DIR` is always set, so the fallback only runs when a test unsets it on purpose.
+ * V3 starts in the project directory. Keep the parent lookup for tools invoked
+ * from a subdirectory. Tests set PREFILL_DATA_DIR to an isolated fixture path.
  */
 export function prefillDataDir(): string {
   const override = process.env.PREFILL_DATA_DIR;
@@ -231,13 +229,7 @@ export function resetPrefillCache(): void {
 }
 
 type SnapshotColumnType =
-  | 'bigint'
-  | 'int'
-  | 'float'
-  | 'text'
-  | 'bool'
-  | 'textArray'
-  | 'bigintArray';
+  'bigint' | 'int' | 'float' | 'text' | 'bool' | 'textArray' | 'bigintArray';
 
 type SnapshotColumn = { readonly name: string; readonly type: SnapshotColumnType };
 
@@ -359,8 +351,8 @@ export function setUserEpochStats(context: handlerContext, stats: UserEpochStats
  * rows drift as the span replays. Measured that way: LeaderboardTotals `global` came out holding
  * a Tide-1 timestamp (1767562070 / 2271 users) instead of the boundary's (1787889670 / 2033).
  *
- * The snapshot already contains the lending balances and debt counts at the cutoff.
- * Restore it verbatim to keep the checkpoint and its accrued points together.
+ * Restore scoring checkpoints with their accrued points. Open debt counts are
+ * rebuilt from token logs and can differ from an older settlement snapshot.
  */
 export async function prefillHistoricEpochsIfNeeded(
   context: handlerContext,
@@ -413,7 +405,7 @@ export async function prefillHistoricEpochsIfNeeded(
     }
   }
 
-  if (snapshot) writePrefillSnapshot(context, snapshot);
+  if (snapshot) await writePrefillSnapshot(context, snapshot);
 }
 
 /**
@@ -470,7 +462,10 @@ function reviveSnapshotRow(columns: SnapshotTable['columns'], row: SnapshotTable
  * column to filter on, so they can only be captured as of the last block of the prefilled span.
  * Legacy Tide files without a cutoff can still be loaded without a snapshot.
  */
-function writePrefillSnapshot(context: handlerContext, snapshot: PrefillSnapshot): void {
+async function writePrefillSnapshot(
+  context: handlerContext,
+  snapshot: PrefillSnapshot
+): Promise<void> {
   for (const [table, dump] of Object.entries(snapshot.tables)) {
     const store = (
       context as unknown as Record<string, { set(entity: unknown): void } | undefined>
@@ -480,8 +475,11 @@ function writePrefillSnapshot(context: handlerContext, snapshot: PrefillSnapshot
     if (!store || typeof store.set !== 'function') {
       throw new Error(`prefill snapshot: no entity store for "${table}"`);
     }
+    const openDebts = table === 'User' ? await countOpenDebts(context) : undefined;
     for (const row of dump.rows) {
-      store.set(reviveSnapshotRow(dump.columns, row));
+      const entity = reviveSnapshotRow(dump.columns, row);
+      if (openDebts) entity.borrowedReservesCount = openDebts.get(String(entity.id)) ?? 0;
+      store.set(entity);
     }
   }
 }

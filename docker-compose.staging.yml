@@ -51,12 +51,14 @@ services:
       - hyperindex-staging
 
   indexer-staging:
-    image: node:22-alpine
+    # Debian (glibc): Envio's native addon does not load on Alpine (musl).
+    image: node:26.15.1-trixie-slim
     container_name: neverland-indexer-staging
     restart: unless-stopped
     working_dir: /app
     environment:
       - NODE_ENV=production
+      - HUSKY=0
       - ENVIO_API_TOKEN=${ENVIO_API_TOKEN}
       - HASURA_GRAPHQL_ENDPOINT=http://hasura-staging:8080/v1/metadata
       - HASURA_GRAPHQL_ADMIN_SECRET=${HASURA_ADMIN_SECRET:-admin-secret}
@@ -77,11 +79,7 @@ services:
       - METRICS_PORT=${METRICS_PORT:-9090}
       - ENVIO_THROTTLE_CHAIN_METADATA_INTERVAL_MILLIS=10000
       - ENVIO_THROTTLE_PRUNE_STALE_DATA_INTERVAL_MILLIS=60000
-      - ENVIO_THROTTLE_LIVE_METRICS_BENCHMARK_INTERVAL_MILLIS=5000
-      - ENVIO_THROTTLE_JSON_FILE_BENCHMARK_INTERVAL_MILLIS=30000
-      # Defer head wake-ups by N ms so one query spans many blocks; 0 = stock behavior.
-      # Recommended 3000 (cuts head requests ~74%). See .env.example for measurements.
-      - ENVIO_HEAD_DEBOUNCE_MS=${ENVIO_HEAD_DEBOUNCE_MS:-0}
+      - ENVIO_TUI=false
       - ENVIO_ENABLE_EXTERNAL_CALLS=${ENVIO_ENABLE_EXTERNAL_CALLS:-false}
       - ENVIO_ENABLE_ETH_CALLS=${ENVIO_ENABLE_ETH_CALLS:-false}
       - ENVIO_ENABLE_NFT_CHAIN_SYNC=${ENVIO_ENABLE_NFT_CHAIN_SYNC:-false}
@@ -103,9 +101,12 @@ services:
         condition: service_healthy
       hasura-staging:
         condition: service_healthy
+    # curl serves the healthcheck and the ops scripts that exec into this container.
     command: >
       sh -c "
-        apk add --no-cache curl &&
+        apt-get update &&
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends curl &&
+        rm -rf /var/lib/apt/lists/* &&
         npm install -g pnpm@10 &&
         pnpm install --frozen-lockfile &&
         pnpm run codegen &&

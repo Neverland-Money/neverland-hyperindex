@@ -21,10 +21,9 @@ import {
   setUserEpochStats,
 } from '../helpers/prefill';
 
-import { TestHelpers } from './v3-test-helpers';
+import { MockDb, TestHelpers } from './v3-test-helpers';
 
-import type { handlerContext } from '../../generated';
-
+import type { EvmOnEventContext as handlerContext } from 'envio';
 /** Past every fixture tide's endTime, so the boundary write is due. Prefill now applies
  *  at the boundary -- the first event at or after the first non-prefilled Tide -- so a
  *  timestamp inside the prefilled span writes nothing. */
@@ -640,9 +639,10 @@ test('prefillDataDir resolves the override, then cwd/data, then the parent data/
     // cwd holds data/ (the repo root).
     assert.equal(prefillDataDir(), repoData);
 
-    // cwd is generated/, the directory `envio start` runs from: no data/ here, but the parent
-    // has it. This is the production case the fallback exists for.
-    process.chdir(path.resolve(prevCwd, 'generated'));
+    // cwd is a repo subdirectory with no data/ of its own, so the parent's data/ is used.
+    // Under v2 this was `generated/`, the directory `envio start` ran from; v3 has no such
+    // subproject and runs from the repo root, which cwd/data already covers.
+    process.chdir(path.resolve(prevCwd, 'src'));
     assert.equal(prefillDataDir(), repoData);
 
     // Neither cwd nor its parent has data/: the cwd form is returned so the caller's error
@@ -747,7 +747,7 @@ test('the boundary snapshot is written after the tides with typed cells', async 
   });
 });
 
-test('the snapshot restores verified lending state without querying each user', async () => {
+test('prefill restores points and recomputes open debt counts from scaled positions in one query', async () => {
   await withScratchDir(async scratch => {
     fs.copyFileSync(path.join(FIXTURES, 'tide-1.json'), path.join(scratch, 'tide-1.json'));
     const tables = {
@@ -755,10 +755,11 @@ test('the snapshot restores verified lending state without querying each user', 
         columns: [
           { name: 'id', type: classify('text', null) },
           { name: 'borrowedReservesCount', type: classify('integer', null) },
+          { name: 'points_id', type: classify('text', null) },
         ],
         rows: [
-          ['closed', '0'],
-          ['active', '1'],
+          ['closed', '2', 'closed'],
+          ['active', '0', 'active'],
         ],
       },
       UserReservePoints: {
@@ -777,15 +778,31 @@ test('the snapshot restores verified lending state without querying each user', 
     const { context } = recordingContext();
     const users: unknown[] = [];
     const balances: unknown[] = [];
+    let queries = 0;
     Object.assign(context, {
-      User: { set: (row: unknown) => users.push(row) },
+      User: {
+        getWhere: async () => [{ id: 'active', borrowedReservesCount: 1 }],
+        set: (row: unknown) => users.push(row),
+      },
+      UserReserve: {
+        getWhere: async (filter: unknown) => {
+          queries += 1;
+          assert.deepEqual(filter, { scaledDebt: { _gt: 0n } });
+          return [
+            { user_id: 'active', reserve_id: 'a', scaledDebt: 1n },
+            { user_id: 'active', reserve_id: 'b', scaledDebt: 5n },
+            { user_id: 'different', reserve_id: 'a', scaledDebt: 1n },
+          ];
+        },
+      },
       UserReservePoints: { set: (row: unknown) => balances.push(row) },
     });
     await withPrefill(scratch, () => prefillHistoricEpochsIfNeeded(context, AFTER_BOUNDARY));
     assert.deepEqual(users, [
-      { id: 'closed', borrowedReservesCount: 0 },
-      { id: 'active', borrowedReservesCount: 1 },
+      { id: 'closed', borrowedReservesCount: 0, points_id: 'closed' },
+      { id: 'active', borrowedReservesCount: 2, points_id: 'active' },
     ]);
+    assert.equal(queries, 1);
     assert.deepEqual(balances, [
       { id: 'treasury:r', lastDepositTokens: 0.0195, totalPoints: 9007199254740993n },
     ]);
@@ -906,5 +923,85 @@ test('a snapshot that names the last tide present is applied', async () => {
       await prefillHistoricEpochsIfNeeded(context, AFTER_BOUNDARY);
     });
     assert.deepEqual(written, [{ id: 'u1' }]);
+  });
+});
+
+test('every user count agrees with open debt at restore and after each token event', async () => {
+  await withScratchDir(async scratch => {
+    fs.copyFileSync(path.join(FIXTURES, 'tide-1.json'), path.join(scratch, 'tide-1.json'));
+    const alice = '0x0000000000000000000000000000000000000101';
+    const bob = '0x0000000000000000000000000000000000000102';
+    const first = '0x0000000000000000000000000000000000000103';
+    const second = '0x0000000000000000000000000000000000000104';
+    const pool = '0x0000000000000000000000000000000000000105';
+    const tables = {
+      User: {
+        columns: [
+          { name: 'id', type: classify('text', null) },
+          { name: 'borrowedReservesCount', type: classify('integer', null) },
+        ],
+        rows: [
+          [alice, '0'],
+          [bob, '4'],
+        ],
+      },
+    };
+    fs.writeFileSync(
+      path.join(scratch, 'prefill-snapshot.json'),
+      encodeSnapshot(tables, 200, 1, 'test')
+    );
+    let mockDb = new MockDb();
+    for (const id of [first, second]) {
+      mockDb = mockDb.entities.SubToken.set({
+        id,
+        pool_id: pool,
+        underlyingAssetAddress: id,
+        underlyingAssetDecimals: 6,
+      });
+    }
+    let logIndex = 0;
+    const debtEvent = async (
+      action: 'Mint' | 'Burn',
+      user: string,
+      token: string,
+      value: bigint
+    ) => {
+      const handler = TestHelpers.VariableDebtToken[action];
+      const event = handler.createMockEvent({
+        ...(action === 'Mint' ? { caller: user, onBehalfOf: user } : { from: user, target: user }),
+        value,
+        balanceIncrease: 0n,
+        index: 10n ** 27n,
+        mockEventData: {
+          block: { number: 32587108, timestamp: AFTER_BOUNDARY },
+          srcAddress: token,
+          logIndex: ++logIndex,
+        },
+      });
+      mockDb = await handler.processEvent({ event, mockDb });
+      const positions = mockDb.entities.UserReserve.getAll();
+      for (const row of mockDb.entities.User.getAll()) {
+        const open = positions.filter(p => p.user_id === row.id && p.scaledDebt > 0n);
+        assert.equal(row.borrowedReservesCount, open.length, `user ${row.id}, log ${logIndex}`);
+      }
+    };
+    await withoutPrefill(async () => {
+      await debtEvent('Mint', alice, first, 7n);
+      await debtEvent('Mint', alice, second, 1n);
+      await debtEvent('Mint', bob, second, 2n);
+      await debtEvent('Burn', bob, second, 2n);
+    });
+    await withPrefill(scratch, async () => {
+      // A token with no registered reserve triggers prefill without a debt write.
+      await debtEvent('Mint', alice, pool, 1n);
+      assert.ok(mockDb.entities.UserEpochStats.getAll().length > 0);
+      assert.equal(mockDb.entities.User.get(alice)?.borrowedReservesCount, 2);
+      assert.equal(mockDb.entities.User.get(bob)?.borrowedReservesCount, 0);
+      await debtEvent('Mint', alice, first, 1n);
+      await debtEvent('Burn', alice, first, 7n);
+      await debtEvent('Burn', alice, first, 1n);
+      await debtEvent('Mint', bob, second, 1n);
+      await debtEvent('Burn', alice, second, 1n);
+    });
   });
 });

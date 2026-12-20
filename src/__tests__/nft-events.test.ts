@@ -469,6 +469,15 @@ test('partnership end timestamps set and clear as expected', async () => {
   assert.equal(updatedRecord?.endTimestamp, undefined);
 });
 
+test('partnership fixtures use the defaults of the configured event name', () => {
+  const { PartnershipAdded, PartnershipAddedLegacy } = TestHelpers.NFTPartnershipRegistry;
+  const current = PartnershipAdded.createMockEvent();
+  const legacy = PartnershipAddedLegacy.createMockEvent();
+  assert.equal(current.params.staticBoostBps, 0n);
+  assert.equal(legacy.params.currentFirstBonus, 0n);
+  assert.equal('staticBoostBps' in legacy.params, false);
+});
+
 test('partnership-added events apply explicit boosts and updates preserve them', async () => {
   const TestHelpers = loadTestHelpers();
   let mockDb = TestHelpers.MockDb.createMockDb();
@@ -1311,7 +1320,7 @@ test('a partnership for a statically configured collection is not registered dyn
   // dynamic PartnerNFT too would dispatch every Transfer twice and double-count balances.
   // The guard lives in the contractRegister callback, so it is driven directly here.
   const added: string[] = [];
-  const context = { addPartnerNFT: (address: string) => added.push(address) };
+  const context = { chain: { PartnerNFT: { add: (address: string) => added.push(address) } } };
   for (const eventName of ['PartnershipAdded', 'PartnershipAddedLegacy']) {
     const register = await getRegisteredContractRegister('NFTPartnershipRegistry', eventName);
     // Upper-cased on purpose: the guard must match on the normalized address.

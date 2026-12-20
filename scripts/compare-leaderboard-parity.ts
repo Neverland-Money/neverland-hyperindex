@@ -28,7 +28,7 @@
  *   { "tides": [{ "epochNumber": "8", "users": ["0x..."] }] }
  */
 
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 
 type Endpoint = { name: string; url: string; secret: string };
 type LiveRuntime = {
@@ -2414,7 +2414,8 @@ function renderExecutionError(error: unknown): string {
   return rendered;
 }
 
-if (require.main === module) {
+const entry = process.argv[1];
+if (entry && existsSync(entry) && realpathSync(entry) === realpathSync(import.meta.filename)) {
   main().catch(error => {
     console.error('parity check failed:', renderExecutionError(error));
     process.exitCode = 2;

@@ -24,8 +24,8 @@ Built with [Envio HyperIndex](https://www.envio.dev/), this indexer leverages:
 
 ## Requirements
 
-- Node.js 22 or newer
-- pnpm 10 or newer
+- Node.js 26.15.1 (see `.nvmrc`)
+- pnpm 10 (use the version pinned by `packageManager` in `package.json`)
 - Docker Desktop (for local development only)
 
 ## Quickstart
@@ -36,7 +36,7 @@ Built with [Envio HyperIndex](https://www.envio.dev/), this indexer leverages:
 # Install dependencies
 pnpm install
 
-# Start local dependencies (Postgres)
+# Start local dependencies (Postgres and Hasura)
 pnpm run local:docker:up
 
 # Generate types and bindings
@@ -89,12 +89,12 @@ Set `ENVIO_LEADERBOARD_LIVE_EPOCH` to the current live Tide for the same replay.
 ### Development Commands
 
 - `pnpm run codegen`: Generate Envio bindings and types from schema and config
-- `pnpm run dev`: Run the local indexer with hot reload
+- `pnpm run dev`: Run the local indexer with hot reload and keep its existing database
 - `pnpm run dev:restart`: Clear local state and reindex from scratch
 - `pnpm run start`: Start the indexer in production mode
-- `pnpm run stop`: Stop the running indexer
-- `pnpm run local:docker:up`: Start local Postgres for development
-- `pnpm run local:docker:down`: Stop local Postgres
+- `pnpm run stop`: Stop the local environment and remove its database
+- `pnpm run local:docker:up`: Start local Postgres and Hasura for development
+- `pnpm run local:docker:down`: Stop local Postgres and Hasura
 
 ### Code Quality
 
@@ -112,8 +112,23 @@ in `biome.json` excludes generated bindings, build output and lockfiles.
 
 ### Testing
 
-- `pnpm run test:build`: Compile handlers and tests to `dist-test`
-- `pnpm run test`: Compile, then run the compiled tests from `dist-test`
+Run `pnpm run codegen` after changing the schema or config. Envio writes project
+types to `.envio/types.d.ts`. Import types from `envio` and register events through
+`src/handlers/registry.ts`. The test adapter in `src/__tests__/v3-test-helpers.ts`
+runs those handlers against in-memory snapshots. The native routing tests in
+`src/__tests__/envio-routing.test.ts` use [Envio's `createTestIndexer()`](https://docs.envio.dev/docs/HyperIndex/testing)
+under `node:test` to simulate same-block discovery and indexed topic filters.
+Use a full local sync to validate SQL persistence and data parity.
+
+For one file, load the test environment before the handlers so production prefill
+settings cannot affect the fixtures.
+
+```bash
+node --import tsx --import ./src/__tests__/test-env-preload.ts --test src/__tests__/pool-events.test.ts
+```
+
+- `pnpm run test:build`: Type-check handlers and tests without emitting files
+- `pnpm run test`: Run the TypeScript tests directly with Node and `tsx`
 - `pnpm run test:coverage`: Generate coverage report
 - `pnpm run test:coverage:check`: Enforce 100% lines/functions/branches/statements
 
@@ -166,6 +181,12 @@ neverland-hyperindex/
 
 ### Network Configuration
 
+Envio **3.21.0** reads `chains` in `config.yaml`. On Monad (143), `block_throttle: 10`
+waits for ten new blocks before fetching near head. Catch-up can span larger ranges.
+A fixed `end_block` flushes the last partial range. Throughput and requests per minute
+still vary with block time, reorgs and contract discovery. See [deployment](DEPLOYMENT.md)
+for patch retirement and verification.
+
 The indexer is configured to track Neverland Protocol on Monad. Update `config.yaml` to:
 
 - Add new contracts or events
@@ -206,7 +227,9 @@ When modifying `schema.graphql`:
 
 ### Self-Hosting
 
-The project includes production-ready Docker Compose configurations for self-hosted deployments.
+For an existing V2 deployment, follow the [V3 migration runbook](DEPLOYMENT.md#migrate-from-v2-to-v3)
+before pulling this release. Replay into a separate checkout with an empty database
+and isolated Hasura metadata. Keep V2 serving until validation and cutover.
 
 #### Architecture
 
@@ -217,7 +240,10 @@ The self-hosted stack includes:
 - **Envio Indexer**: Event processing and data aggregation
 - **Cloudflare Tunnel** (optional): Secure external access without exposing ports
 
-#### Quick Start
+#### Quick Start for a New Installation
+
+Use these commands only for an empty stack. Running them on the active V2
+checkout would reuse its database and Hasura metadata.
 
 1. **Create environment file** (`.env`):
 
@@ -331,12 +357,16 @@ cat backup.sql | docker exec -i neverland-postgres psql -U postgres envio
 
 #### Updating the Indexer
 
+Use this path only for compatible V3 updates that require no replay, with
+Postgres and Hasura already running. For V2, follow the
+[isolated migration](DEPLOYMENT.md#migrate-from-v2-to-v3).
+
 ```bash
 # Pull latest code
 git pull origin main
 
-# Rebuild and restart (preserves data)
-docker compose -f docker-compose.prod.yml up -d --build
+# Reload the bind-mounted source and preserve the database
+docker compose -f docker-compose.prod.yml up -d --no-deps --force-recreate indexer
 
 # View startup logs
 docker compose -f docker-compose.prod.yml logs -f indexer
@@ -382,7 +412,7 @@ docker exec neverland-postgres psql -U postgres -d envio -c "SELECT 1"
 **Out of memory:**
 
 - Increase Docker memory limit (Settings → Resources)
-- Adjust `ENVIO_THROTTLE_*` environment variables to reduce concurrency
+- Monitor `envio_source_request_total` by method and tune `block_throttle` for head batching
 
 ### Per-market aggregates and history
 
@@ -399,10 +429,12 @@ Two things to know before querying them:
   (24h, 7d, MTD) is the difference between two `PoolStatsSnapshot` rows, not a
   sum of rows. The per-pool rows sum back to the `ProtocolStats` total only on an
   index built from genesis — see the reindex note below.
-- `utilizationRate` on `PoolStats` / `ProtocolStats` is debt over aToken supply.
-  It is **not** comparable to `Reserve.utilizationRate`, which divides
-  `totalLiquidity - availableLiquidity` by `totalLiquidity`. Do not mix them in
-  one chart or reconcile one against the other.
+- `utilizationRate` is debt divided by available cash plus debt, or zero for an
+  empty market. A reserve values its scaled debt at the latest borrow index
+  from either a debt token event or `ReserveDataUpdated`. Its cash balance is
+  `availableLiquidity`. Pools and the protocol use the booked USD totals
+  `borrowsE8` and `availableE8`. These can lag a reserve index update until the
+  next debt event. The same rules apply to history. Reindex to refresh past rates.
 
 As with the entities below, historical rows only exist after a reindex from the
 release that introduced them.
@@ -414,7 +446,7 @@ release that introduced them.
 Supply/RedeemUnderlying/Borrow/Repay/LiquidationCall and ReserveDataUpdated
 handlers — the migrated `neverland-app` Pro feed and APR charts query them
 directly. Historical rows only exist after a reindex from the release that
-introduced them (staging-first via `prod:upgrade` / `zero-downtime-update.sh`).
+introduced them. For the V3 cutover, use the [isolated migration](DEPLOYMENT.md#migrate-from-v2-to-v3).
 
 ## Querying the Indexer
 
@@ -548,7 +580,7 @@ query {
 This project maintains high code quality standards:
 
 - **Pre-commit hooks**: Enforce code generation cleanliness, formatting, linting, type checks, and the coverage gate
-- **CI/CD**: Enforce formatting, linting, and generated-source cleanliness
+- **CI**: Enforce formatting, linting, type checks, and generated-source cleanliness
 - **Test Coverage**: Require 100% statements, branches, functions, and lines for included sources; `src/handlers/lp.ts` is the sole executable coverage exception
 - **Type Safety**: Strict TypeScript configuration
 

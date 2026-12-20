@@ -8,6 +8,36 @@ Newest first.
 
 ## Unreleased
 
+### Envio V3
+
+Envio 3.21.0 groups Monad head queries with `block_throttle: 10`. The time
+debounce and block quantization patches have been retired. The threshold
+controls head batching. Historical synchronization can still hit a rate limit.
+
+### Reserve cash accounting
+
+Reserve cash and lifetime cash totals now follow Pool events. A repayment with
+aTokens moves no cash. Liquidations add debt covered and deduct collateral only
+when paid in underlying. Token logs still determine positions, token supply,
+`totalLiquidity` and `totalSupplies`. Reserve history keeps the token log IDs.
+The reserve sums the rounded balance changes of all transfer participants
+who use the asset as collateral. Even when both do, the changes can differ
+by one raw unit. A nonzero change creates a reserve history entry.
+
+Reserve, pool and protocol utilization now divide debt by cash plus debt.
+This keeps rates between zero and one when cash exceeds rounded token supply.
+
+**Data impact.** Reindex from the configured start blocks with historical prefill
+enabled. `PendingReserveCash` pairs token and Pool events in a transaction.
+`UserReservePoints.lastEligibleDepositRaw` stores the eligible value of positions
+with fee shares at each checkpoint. Full balances remain visible. At block
+132,060,000 this changes one live Tide 12 USDT0 holder's score by
++0.000000205835653790 points. No rank changes.
+
+Prefill recomputes open reserve counts from positive scaled debt. This corrects
+214 live counters and preserves all frozen scores and payouts for Tides 1–11.
+See the [rollback instructions](DEPLOYMENT.md#rollback).
+
 ### Treasury balances and rounding on withdrawals and repayments
 
 Pool fee mints now credit the treasury's aToken position and balance history. They add
@@ -48,7 +78,8 @@ the gateway so the withdrawal debits the owner by that exact amount.
 Prefill keeps the existing Tide 1–8 files and adds the finalized indexer rows for
 Tides 9–11. The snapshot at block **125,039,690** includes the final settlements
 between Tides 11 and 12. It pairs the historical scoring state with corrected
-lending balances and open debt counts. The loader restores those fields directly.
+lending balances. At the boundary, prefill counts open debts from live positions
+for each user.
 From Tide 9 onward, loading and verification require the next Tide's start time.
 The loader also checks that the snapshot belongs to the last frozen Tide.
 The export and verification commands reject empty, malformed and reversed ranges.

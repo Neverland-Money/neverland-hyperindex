@@ -3,25 +3,30 @@
  * Supply, Borrow, Repay, Withdraw, Liquidation, FlashLoan, etc.
  */
 
-import { Pool } from '../../generated';
-import type { handlerContext } from '../../generated';
+import { indexer } from './registry';
+import type { EvmOnEventContext as handlerContext } from 'envio';
 import {
   recordProtocolTransaction,
   getOrCreateUser,
   getAssetPriceUSD,
-  getReserveNormalizedIncome,
-  getReserveNormalizedVariableDebt,
+  maybeStoreEpochEndReserveSnapshot,
   addReserveToUserList,
   getOrCreateProtocolStats,
   getOrCreateUserDailyActivity,
   awardDailyRepayPoints,
   awardDailyWithdrawPoints,
   pendingATokenDebitId,
+  pendingReserveCashId,
+  type ReserveCashAction,
 } from './shared';
 import { calculateGrowth, toDecimal } from '../helpers/math';
 import { getCurrentDay } from '../helpers/points';
 import { getHistoryEntityId } from '../helpers/entityHelpers';
-import { updateReserveUsdValues } from '../helpers/protocolAggregation';
+import {
+  computeUtilizationRate,
+  latestVariableDebt,
+  updateReserveUsdValues,
+} from '../helpers/protocolAggregation';
 import { normalizeAddress, FLASH_LOAN_PREMIUM_TO_TREASURY_BLOCK } from '../helpers/constants';
 
 async function resolvePoolId(context: handlerContext, contractAddress: string): Promise<string> {
@@ -126,100 +131,73 @@ async function updateUsageAsCollateral(
   }
 }
 
-async function maybeStoreEpochEndReserveSnapshot(
+async function takeCashHistory(
   context: handlerContext,
-  reserve: {
-    variableBorrowRate: bigint;
-    variableBorrowIndex: bigint;
-    utilizationRate: number;
-    liquidityIndex: bigint;
-    liquidityRate: bigint;
-    totalLiquidity: bigint;
-    totalATokenSupply: bigint;
-    totalLiquidityAsCollateral: bigint;
-    availableLiquidity: bigint;
-    priceInUsdE8: bigint;
-    priceInUsd: number;
-    accruedToTreasury: bigint;
-    totalScaledDebt: bigint;
-    totalCurrentDebt: bigint;
-    lifetimeScaledDebt: bigint;
-    lifetimeCurrentDebt: bigint;
-    lifetimeLiquidity: bigint;
-    lifetimeRepayments: bigint;
-    lifetimeWithdrawals: bigint;
-    lifetimeBorrows: bigint;
-    lifetimeLiquidated: bigint;
-    lifetimeFlashLoans: bigint;
-    lifetimeFlashLoanPremium: bigint;
-    lifetimeFlashLoanLPPremium: bigint;
-    lifetimeFlashLoanProtocolPremium: bigint;
-    lifetimeReserveFactorAccrued: bigint;
-    lifetimePortalLPFee: bigint;
-    lifetimePortalProtocolFee: bigint;
-    lifetimeSuppliersInterestEarned: bigint;
-    lastUpdateTimestamp: number;
-  },
+  txHash: string,
   reserveId: string,
-  timestamp: number
-): Promise<void> {
-  const state = await context.LeaderboardState.get('current');
-  if (!state || state.currentEpochNumber === 0n || state.isActive) {
-    return;
-  }
-
-  const epoch = await context.LeaderboardEpoch.get(state.currentEpochNumber.toString());
-  if (!epoch || epoch.endTime === undefined) return;
-
-  const epochEndTime = epoch.endTime;
-  if (timestamp <= epochEndTime) return;
-  if (reserve.lastUpdateTimestamp > epochEndTime) return;
-
-  const snapshotId = `epochEnd:${state.currentEpochNumber.toString()}:${reserveId}`;
-  const existing = await context.ReserveParamsHistoryItem.get(snapshotId);
-  if (existing) return;
-
-  const liquidityIndexAtEnd = getReserveNormalizedIncome(reserve, epochEndTime);
-  const variableBorrowIndexAtEnd = getReserveNormalizedVariableDebt(reserve, epochEndTime);
-
-  // Snapshot reserve indices at epoch end for accurate gap settlements.
-  context.ReserveParamsHistoryItem.set({
-    id: snapshotId,
-    reserve_id: reserveId,
-    variableBorrowRate: reserve.variableBorrowRate,
-    variableBorrowIndex: variableBorrowIndexAtEnd,
-    utilizationRate: reserve.utilizationRate,
-    liquidityIndex: liquidityIndexAtEnd,
-    liquidityRate: reserve.liquidityRate,
-    totalLiquidity: reserve.totalLiquidity,
-    totalATokenSupply: reserve.totalATokenSupply,
-    totalLiquidityAsCollateral: reserve.totalLiquidityAsCollateral,
-    availableLiquidity: reserve.availableLiquidity,
-    priceInEth: reserve.priceInUsdE8,
-    priceInUsd: reserve.priceInUsd,
-    timestamp: epochEndTime,
-    accruedToTreasury: reserve.accruedToTreasury,
-    totalScaledDebt: reserve.totalScaledDebt,
-    totalCurrentDebt: reserve.totalCurrentDebt,
-    lifetimeScaledDebt: reserve.lifetimeScaledDebt,
-    lifetimeCurrentDebt: reserve.lifetimeCurrentDebt,
-    lifetimeLiquidity: reserve.lifetimeLiquidity,
-    lifetimeRepayments: reserve.lifetimeRepayments,
-    lifetimeWithdrawals: reserve.lifetimeWithdrawals,
-    lifetimeBorrows: reserve.lifetimeBorrows,
-    lifetimeLiquidated: reserve.lifetimeLiquidated,
-    lifetimeFlashLoans: reserve.lifetimeFlashLoans,
-    lifetimeFlashLoanPremium: reserve.lifetimeFlashLoanPremium,
-    lifetimeFlashLoanLPPremium: reserve.lifetimeFlashLoanLPPremium,
-    lifetimeFlashLoanProtocolPremium: reserve.lifetimeFlashLoanProtocolPremium,
-    lifetimeReserveFactorAccrued: reserve.lifetimeReserveFactorAccrued,
-    lifetimePortalLPFee: reserve.lifetimePortalLPFee,
-    lifetimePortalProtocolFee: reserve.lifetimePortalProtocolFee,
-    lifetimeSuppliersInterestEarned: reserve.lifetimeSuppliersInterestEarned,
-  });
+  action: ReserveCashAction
+) {
+  const id = pendingReserveCashId(txHash, reserveId, action);
+  const pending = await context.PendingReserveCash.get(id);
+  if (pending) context.PendingReserveCash.deleteUnsafe(id);
+  return pending?.historyId;
 }
 
-Pool.Supply.handler(async ({ event, context }) => {
+// The token logs describe changes in rounded balances. Only the Pool action
+// gives the underlying cash flow. A liquidation can affect both sides of one
+// reserve, so each leg reads the latest state before updating its aggregates.
+async function updateReserveCash(
+  context: handlerContext,
+  reserveId: string,
+  block: { number: number; timestamp: number },
+  {
+    supply = 0n,
+    withdrawal = 0n,
+    borrow = 0n,
+    repayment = 0n,
+    liquidated = 0n,
+    collateralPayout = 0n,
+  }: {
+    supply?: bigint;
+    withdrawal?: bigint;
+    borrow?: bigint;
+    repayment?: bigint;
+    liquidated?: bigint;
+    collateralPayout?: bigint;
+  },
+  historyId: string | undefined
+) {
+  const reserve = await context.Reserve.get(reserveId);
+  if (!reserve) return;
+  const cash = {
+    availableLiquidity:
+      reserve.availableLiquidity + supply + repayment - withdrawal - borrow - collateralPayout,
+    lifetimeLiquidity: reserve.lifetimeLiquidity + supply,
+    lifetimeWithdrawals: reserve.lifetimeWithdrawals + withdrawal,
+    lifetimeBorrows: reserve.lifetimeBorrows + borrow,
+    lifetimeRepayments: reserve.lifetimeRepayments + repayment,
+    lifetimeLiquidated: reserve.lifetimeLiquidated + liquidated,
+  };
+  const updated = { ...reserve, ...cash };
+  context.Reserve.set(updated);
+  await updateReserveUsdValues(context, reserveId, reserve.underlyingAsset, block);
+  // Keep the original token log ID and its snapshot of the token balances.
+  if (historyId) {
+    const history = await context.ReserveParamsHistoryItem.get(historyId);
+    if (history)
+      context.ReserveParamsHistoryItem.set({
+        ...history,
+        ...cash,
+        utilizationRate: computeUtilizationRate(
+          latestVariableDebt(history, reserve.pool_id, block.number),
+          cash.availableLiquidity
+        ),
+      });
+  }
+  return updated;
+}
+
+indexer.onEvent({ contract: 'Pool', event: 'Supply' }, async ({ event, context }) => {
   try {
     // context.log.debug(`Processing Supply event for user ${event.params.onBehalfOf}`);
 
@@ -237,6 +215,15 @@ Pool.Supply.handler(async ({ event, context }) => {
     const callerId = normalizeAddress(event.params.user);
     const userReserveId = `${userId}-${reserveId}`;
 
+    await updateReserveCash(
+      context,
+      reserveId,
+      event.block,
+      {
+        supply: event.params.amount,
+      },
+      await takeCashHistory(context, event.transaction.hash, reserveId, 'supply')
+    );
     await getOrCreateUser(context, userId);
     await getOrCreateUser(context, callerId);
 
@@ -319,7 +306,7 @@ async function takeATokenDebit(
   return debit;
 }
 
-Pool.Withdraw.handler(async ({ event, context }) => {
+indexer.onEvent({ contract: 'Pool', event: 'Withdraw' }, async ({ event, context }) => {
   const txHash = event.transaction.hash;
   const timestamp = Number(event.block.timestamp);
   const blockNumber = BigInt(event.block.number);
@@ -328,7 +315,15 @@ Pool.Withdraw.handler(async ({ event, context }) => {
   const poolId = await resolvePoolId(context, event.srcAddress);
   const asset = normalizeAddress(event.params.reserve);
   const reserveId = `${asset}-${poolId}`;
+  const amount = event.params.amount;
   const debit = await takeATokenDebit(context, txHash, event.params.user, reserveId);
+  const reserve = await updateReserveCash(
+    context,
+    reserveId,
+    event.block,
+    { withdrawal: amount },
+    debit && getHistoryEntityId(txHash, debit.logIndex)
+  );
   if (!debit) return;
 
   // Keep the token log's identity and owner, including through a gateway.
@@ -337,7 +332,6 @@ Pool.Withdraw.handler(async ({ event, context }) => {
   const receiver = normalizeAddress(event.params.to);
   const userReserveId = `${user}-${reserveId}`;
   const id = `${txHash}:${debit.logIndex}:${userReserveId}`;
-  const amount = event.params.amount;
   const assetPriceUSD = await getAssetPriceUSD(context, asset, timestamp);
   context.RedeemUnderlying.set({
     id,
@@ -366,17 +360,7 @@ Pool.Withdraw.handler(async ({ event, context }) => {
     logIndex: debit.logIndex,
   });
 
-  const historyId = getHistoryEntityId(txHash, debit.logIndex);
-  const history = await context.ReserveParamsHistoryItem.get(historyId);
-  if (history) {
-    context.ReserveParamsHistoryItem.set({
-      ...history,
-      lifetimeWithdrawals: history.lifetimeWithdrawals + amount,
-    });
-  }
-  const reserve = await context.Reserve.get(reserveId);
   if (!reserve) return;
-  context.Reserve.set({ ...reserve, lifetimeWithdrawals: reserve.lifetimeWithdrawals + amount });
 
   const eligible = debit.eligibleAmount ?? amount;
   if (eligible === 0n) return;
@@ -397,7 +381,7 @@ Pool.Withdraw.handler(async ({ event, context }) => {
   await awardDailyWithdrawPoints(context, user, timestamp, blockNumber);
 });
 
-Pool.Borrow.handler(async ({ event, context }) => {
+indexer.onEvent({ contract: 'Pool', event: 'Borrow' }, async ({ event, context }) => {
   try {
     // context.log.debug(`Processing Borrow event for user ${event.params.onBehalfOf}`);
 
@@ -414,6 +398,15 @@ Pool.Borrow.handler(async ({ event, context }) => {
     const userId = normalizeAddress(event.params.onBehalfOf);
     const userReserveId = `${userId}-${reserveId}`;
 
+    await updateReserveCash(
+      context,
+      reserveId,
+      event.block,
+      {
+        borrow: event.params.amount,
+      },
+      await takeCashHistory(context, event.transaction.hash, reserveId, 'borrow')
+    );
     await getOrCreateUser(context, userId);
     await getOrCreateUser(context, normalizeAddress(event.params.user));
 
@@ -473,7 +466,7 @@ Pool.Borrow.handler(async ({ event, context }) => {
   /* c8 ignore end */
 });
 
-Pool.Repay.handler(async ({ event, context }) => {
+indexer.onEvent({ contract: 'Pool', event: 'Repay' }, async ({ event, context }) => {
   await recordProtocolTransaction(
     context,
     event.transaction.hash,
@@ -533,7 +526,16 @@ Pool.Repay.handler(async ({ event, context }) => {
   // A debt token debit also occurs on liquidation. Only the pool confirms
   // repayment and its exact amount, including repayments on behalf of others.
   const timestamp = Number(event.block.timestamp);
-  const reserve = await context.Reserve.get(reserveId);
+  const historyId = await takeCashHistory(context, event.transaction.hash, reserveId, 'repayment');
+  const reserve = event.params.useATokens
+    ? await context.Reserve.get(reserveId)
+    : await updateReserveCash(
+        context,
+        reserveId,
+        event.block,
+        { repayment: event.params.amount },
+        historyId
+      );
   if (reserve) {
     const activity = await getOrCreateUserDailyActivity(
       context,
@@ -609,7 +611,7 @@ Pool.Repay.handler(async ({ event, context }) => {
   });
 });
 
-Pool.FlashLoan.handler(async ({ event, context }) => {
+indexer.onEvent({ contract: 'Pool', event: 'FlashLoan' }, async ({ event, context }) => {
   await recordProtocolTransaction(
     context,
     event.transaction.hash,
@@ -685,7 +687,7 @@ Pool.FlashLoan.handler(async ({ event, context }) => {
   });
 });
 
-Pool.LiquidationCall.handler(async ({ event, context }) => {
+indexer.onEvent({ contract: 'Pool', event: 'LiquidationCall' }, async ({ event, context }) => {
   try {
     // context.log.info(
     //   `Processing Liquidation for user ${event.params.user} by ${event.params.liquidator}`
@@ -705,18 +707,30 @@ Pool.LiquidationCall.handler(async ({ event, context }) => {
     const debtReserveId = `${debtAsset}-${poolId}`;
     const userId = normalizeAddress(event.params.user);
 
-    if (!event.params.receiveAToken) {
-      await takeATokenDebit(context, event.transaction.hash, userId, collateralReserveId);
-    }
+    const txHash = event.transaction.hash;
+    const debit = event.params.receiveAToken
+      ? undefined
+      : await takeATokenDebit(context, txHash, userId, collateralReserveId);
 
-    const collateralReserve = await context.Reserve.get(collateralReserveId);
-    if (collateralReserve) {
-      context.Reserve.set({
-        ...collateralReserve,
-        lifetimeLiquidated:
-          collateralReserve.lifetimeLiquidated + event.params.liquidatedCollateralAmount,
-      });
-    }
+    await updateReserveCash(
+      context,
+      debtReserveId,
+      event.block,
+      {
+        repayment: event.params.debtToCover,
+      },
+      await takeCashHistory(context, txHash, debtReserveId, 'repayment')
+    );
+    await updateReserveCash(
+      context,
+      collateralReserveId,
+      event.block,
+      {
+        liquidated: event.params.liquidatedCollateralAmount,
+        collateralPayout: event.params.receiveAToken ? 0n : event.params.liquidatedCollateralAmount,
+      },
+      debit && getHistoryEntityId(txHash, debit.logIndex)
+    );
 
     await getOrCreateUser(context, userId);
     await getOrCreateUser(context, normalizeAddress(event.params.liquidator));
@@ -773,59 +787,65 @@ Pool.LiquidationCall.handler(async ({ event, context }) => {
   /* c8 ignore end */
 });
 
-Pool.ReserveUsedAsCollateralEnabled.handler(async ({ event, context }) => {
-  await recordProtocolTransaction(
-    context,
-    event.transaction.hash,
-    Number(event.block.timestamp),
-    BigInt(event.block.number)
-  );
+indexer.onEvent(
+  { contract: 'Pool', event: 'ReserveUsedAsCollateralEnabled' },
+  async ({ event, context }) => {
+    await recordProtocolTransaction(
+      context,
+      event.transaction.hash,
+      Number(event.block.timestamp),
+      BigInt(event.block.number)
+    );
 
-  const poolId = await resolvePoolId(context, event.srcAddress);
-  const reserveAddress = normalizeAddress(event.params.reserve);
-  const reserveId = `${reserveAddress}-${poolId}`;
-  const userId = normalizeAddress(event.params.user);
-  const userReserveId = `${userId}-${reserveId}`;
+    const poolId = await resolvePoolId(context, event.srcAddress);
+    const reserveAddress = normalizeAddress(event.params.reserve);
+    const reserveId = `${reserveAddress}-${poolId}`;
+    const userId = normalizeAddress(event.params.user);
+    const userReserveId = `${userId}-${reserveId}`;
 
-  await updateUsageAsCollateral(context, {
-    txHash: event.transaction.hash,
-    logIndex: Number(event.logIndex),
-    timestamp: Number(event.block.timestamp),
-    poolId,
-    reserveId,
-    userId,
-    userReserveId,
-    toState: true,
-  });
-});
+    await updateUsageAsCollateral(context, {
+      txHash: event.transaction.hash,
+      logIndex: Number(event.logIndex),
+      timestamp: Number(event.block.timestamp),
+      poolId,
+      reserveId,
+      userId,
+      userReserveId,
+      toState: true,
+    });
+  }
+);
 
-Pool.ReserveUsedAsCollateralDisabled.handler(async ({ event, context }) => {
-  await recordProtocolTransaction(
-    context,
-    event.transaction.hash,
-    Number(event.block.timestamp),
-    BigInt(event.block.number)
-  );
+indexer.onEvent(
+  { contract: 'Pool', event: 'ReserveUsedAsCollateralDisabled' },
+  async ({ event, context }) => {
+    await recordProtocolTransaction(
+      context,
+      event.transaction.hash,
+      Number(event.block.timestamp),
+      BigInt(event.block.number)
+    );
 
-  const poolId = await resolvePoolId(context, event.srcAddress);
-  const reserveAddress = normalizeAddress(event.params.reserve);
-  const reserveId = `${reserveAddress}-${poolId}`;
-  const userId = normalizeAddress(event.params.user);
-  const userReserveId = `${userId}-${reserveId}`;
+    const poolId = await resolvePoolId(context, event.srcAddress);
+    const reserveAddress = normalizeAddress(event.params.reserve);
+    const reserveId = `${reserveAddress}-${poolId}`;
+    const userId = normalizeAddress(event.params.user);
+    const userReserveId = `${userId}-${reserveId}`;
 
-  await updateUsageAsCollateral(context, {
-    txHash: event.transaction.hash,
-    logIndex: Number(event.logIndex),
-    timestamp: Number(event.block.timestamp),
-    poolId,
-    reserveId,
-    userId,
-    userReserveId,
-    toState: false,
-  });
-});
+    await updateUsageAsCollateral(context, {
+      txHash: event.transaction.hash,
+      logIndex: Number(event.logIndex),
+      timestamp: Number(event.block.timestamp),
+      poolId,
+      reserveId,
+      userId,
+      userReserveId,
+      toState: false,
+    });
+  }
+);
 
-Pool.ReserveDataUpdated.handler(async ({ event, context }) => {
+indexer.onEvent({ contract: 'Pool', event: 'ReserveDataUpdated' }, async ({ event, context }) => {
   await recordProtocolTransaction(
     context,
     event.transaction.hash,
@@ -839,12 +859,9 @@ Pool.ReserveDataUpdated.handler(async ({ event, context }) => {
 
   const reserve = await context.Reserve.get(reserveId);
   if (reserve) {
-    await maybeStoreEpochEndReserveSnapshot(
-      context,
-      reserve,
-      reserveId,
-      Number(event.block.timestamp)
-    );
+    await maybeStoreEpochEndReserveSnapshot(context, reserve, Number(event.block.timestamp), {
+      updatesIndices: true,
+    });
 
     // Calculate interest growth between updates
     const prevTimestamp = BigInt(reserve.lastUpdateTimestamp);
@@ -888,11 +905,11 @@ Pool.ReserveDataUpdated.handler(async ({ event, context }) => {
     });
 
     // Update USD aggregates with new accrued interest
-    await updateReserveUsdValues(context, reserveId, reserveAddress, Number(event.block.timestamp));
+    await updateReserveUsdValues(context, reserveId, reserveAddress, event.block);
   }
 });
 
-Pool.MintedToTreasury.handler(async ({ event, context }) => {
+indexer.onEvent({ contract: 'Pool', event: 'MintedToTreasury' }, async ({ event, context }) => {
   await recordProtocolTransaction(
     context,
     event.transaction.hash,
@@ -928,11 +945,11 @@ Pool.MintedToTreasury.handler(async ({ event, context }) => {
     // feed is this aggregator - never saw a single unit of treasury revenue.
     // updateReserveUsdValues reads that same watermark, books the delta to both
     // rows and advances it, so the amount is still counted exactly once.
-    await updateReserveUsdValues(context, reserveId, reserveAddress, Number(event.block.timestamp));
+    await updateReserveUsdValues(context, reserveId, reserveAddress, event.block);
   }
 });
 
-Pool.UserEModeSet.handler(async ({ event, context }) => {
+indexer.onEvent({ contract: 'Pool', event: 'UserEModeSet' }, async ({ event, context }) => {
   await recordProtocolTransaction(
     context,
     event.transaction.hash,
@@ -961,24 +978,27 @@ Pool.UserEModeSet.handler(async ({ event, context }) => {
   });
 });
 
-Pool.IsolationModeTotalDebtUpdated.handler(async ({ event, context }) => {
-  await recordProtocolTransaction(
-    context,
-    event.transaction.hash,
-    Number(event.block.timestamp),
-    BigInt(event.block.number)
-  );
+indexer.onEvent(
+  { contract: 'Pool', event: 'IsolationModeTotalDebtUpdated' },
+  async ({ event, context }) => {
+    await recordProtocolTransaction(
+      context,
+      event.transaction.hash,
+      Number(event.block.timestamp),
+      BigInt(event.block.number)
+    );
 
-  const poolId = await resolvePoolId(context, event.srcAddress);
-  const assetAddress = normalizeAddress(event.params.asset);
-  const reserveId = `${assetAddress}-${poolId}`;
-  const id = `${event.transaction.hash}-${event.logIndex}`;
+    const poolId = await resolvePoolId(context, event.srcAddress);
+    const assetAddress = normalizeAddress(event.params.asset);
+    const reserveId = `${assetAddress}-${poolId}`;
+    const id = `${event.transaction.hash}-${event.logIndex}`;
 
-  context.IsolationModeTotalDebtUpdated.set({
-    id,
-    isolatedDebt: event.params.totalDebt,
-    pool_id: poolId,
-    reserve_id: reserveId,
-    timestamp: Number(event.block.timestamp),
-  });
-});
+    context.IsolationModeTotalDebtUpdated.set({
+      id,
+      isolatedDebt: event.params.totalDebt,
+      pool_id: poolId,
+      reserve_id: reserveId,
+      timestamp: Number(event.block.timestamp),
+    });
+  }
+);

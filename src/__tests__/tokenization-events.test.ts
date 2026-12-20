@@ -141,6 +141,42 @@ test('price observed normalizes price and records history', async () => {
   assert.equal(updated?.isFallbackRequired, false);
 });
 
+for (const [contract, token] of [
+  ['AToken', ADDRESSES.aToken],
+  ['VariableDebtToken', ADDRESSES.variableToken],
+] as const) {
+  test(`${contract} ignores a zero base unit even when the price read succeeded`, async () => {
+    const eventData = createEventDataFactory();
+    const route = TestHelpers[contract].PriceObserved;
+    const params = { asset: ADDRESSES.asset, oracle: ADDRESSES.oracle, ok: true };
+    const valid = route.createMockEvent({
+      ...params,
+      price: 2000n,
+      baseUnit: 1000n,
+      ...eventData(3, 120, token),
+    });
+    const mockDb = await route.processEvent({
+      event: valid,
+      mockDb: TestHelpers.MockDb.createMockDb(),
+    });
+    const previous = mockDb.entities.PriceOracleAsset.get(ADDRESSES.asset);
+    assert.equal(previous?.priceInEth, 200000000n);
+
+    const missingUnit = route.createMockEvent({
+      ...params,
+      price: 3000n,
+      baseUnit: 0n,
+      ...eventData(4, 130, token),
+    });
+    const next = await route.processEvent({ event: missingUnit, mockDb });
+    assert.deepEqual(next.entities.PriceOracleAsset.get(ADDRESSES.asset), previous);
+    assert.deepEqual(
+      next.entities.PriceHistoryItem.getAll(),
+      mockDb.entities.PriceHistoryItem.getAll()
+    );
+  });
+}
+
 test('gateway withdrawals attribute redeem to actual user', async () => {
   const TestHelpers = loadTestHelpers();
   let mockDb = TestHelpers.MockDb.createMockDb();
@@ -359,7 +395,7 @@ test('aToken burn updates balances and reserve totals', async () => {
 
   const updatedReserve = mockDb.entities.Reserve.get(reserveId);
   assert.equal(updatedReserve?.totalATokenSupply, 900n);
-  assert.equal(updatedReserve?.availableLiquidity, 900n);
+  assert.equal(updatedReserve?.availableLiquidity, 1000n);
   assert.equal(updatedReserve?.totalLiquidity, 900n);
   assert.equal(updatedReserve?.totalLiquidityAsCollateral, 100n);
 });
@@ -681,6 +717,8 @@ test('balance transfers create user reserves and adjust collateral totals', asyn
   const toReserve = mockDb.entities.UserReserve.get(toId);
   mockDb = mockDb.entities.UserReserve.set({
     ...fromReserve,
+    scaledATokenBalance: 100n,
+    currentATokenBalance: 100n,
     usageAsCollateralEnabledOnUser: true,
   });
   mockDb = mockDb.entities.UserReserve.set({

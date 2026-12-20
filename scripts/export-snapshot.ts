@@ -283,7 +283,10 @@ export function keepSettledFields(
       }
       const balances = ['lastDepositTokens', 'lastDepositUsd', 'lastBorrowTokens', 'lastBorrowUsd'];
       rows.push(
-        corrected.columns.map(({ name }) => balances.includes(name) ? '0' : row[index(settled, name)])
+        corrected.columns.map(({ name }) => {
+          if (name === 'lastEligibleDepositRaw') return null;
+          return balances.includes(name) ? '0' : row[index(settled, name)];
+        })
       );
       continue;
     }

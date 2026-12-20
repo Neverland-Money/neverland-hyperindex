@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 An [Envio HyperIndex](https://docs.envio.dev/) indexer for the Neverland DeFi protocol on **Monad mainnet (chain id 143)**. It ingests on-chain events, runs TypeScript handlers over them, and writes entities to Postgres exposed via a Hasura/Envio GraphQL API. It indexes an Aave-V3-style lending market, DUST tokenomics + veDUST (`DustLock`) voting escrow, a points/leaderboard system, NFT partnership multipliers, LP-position points, and a profile-item shop.
 
-Runtime is Node **22.18.0** (`.nvmrc`), package manager **pnpm 10** (see `packageManager` in `package.json`). `dependencies` are only `envio` and `viem`.
+Runtime is Node **26.15.1** (`.nvmrc`), package manager **pnpm 10** (see `packageManager` in `package.json`). `dependencies` are only `envio` and `viem`.
 
 ## The codegen loop (read this first)
 
@@ -16,41 +16,50 @@ Three files are the source of truth, and they must stay in sync:
 - **`schema.graphql`** — the entity/enum definitions that become the DB tables and the GraphQL API.
 - **`src/handlers/*.ts`** — the event-handler logic.
 
-`pnpm run codegen` reads `config.yaml` + `schema.graphql` and regenerates the ignored `generated/` package (and `.envio/types.d.ts`, wired into the `envio` module by `envio-env.d.ts`). **Handlers import their contract bindings and entity types from `'../../generated'`.** After editing `config.yaml` or `schema.graphql`, re-run codegen or types/handlers will be stale. `pnpm run type-check` runs `envio codegen` before `tsc --noEmit` for exactly this reason.
+Envio 3.21.0 generates `.envio/types.d.ts` from `config.yaml` and `schema.graphql`.
+The tracked `envio-env.d.ts` loads those bindings. Import types from `envio` and use
+`indexer.onEvent` from `src/handlers/registry.ts` for registrations. Run `pnpm run codegen`
+after either input changes. `pnpm run type-check` runs codegen before `tsc --noEmit`.
+Chain 143 uses native `block_throttle: 10` to batch head queries. Catch-up can fetch
+larger ranges.
 
 ## Common commands
 
 ```bash
 pnpm install                       # install deps
 pnpm run local:docker:up           # start local Postgres (Docker Desktop required)
-pnpm run codegen                   # regenerate generated/ after config.yaml or schema.graphql edits
+pnpm run codegen                   # regenerate .envio/types.d.ts after config.yaml or schema.graphql edits
 pnpm run dev                       # run local indexer with hot reload
 pnpm run dev:restart               # clear local state and reindex from scratch
 pnpm run type-check                # codegen + tsc --noEmit
 pnpm run format / lint / lint:fix  # Biome (see biome.json)
 ```
 
-Testing (Node's built-in `node:test`; the suite is compiled with `tsc` to `dist-test/` first and runs from there):
+Node's test runner uses `tsx` to run TypeScript directly. Keep the test preload first
+so local environment settings cannot enable production prefill during tests.
 
 ```bash
-pnpm run test                      # tsc -> dist-test, then run dist-test/src/__tests__/*.test.js
-pnpm run test:build                # compile handlers and tests to dist-test only
-pnpm run test:coverage             # c8 coverage report
+pnpm run test
+pnpm run test:build                # type-check without emitting files
+pnpm run test:coverage
 pnpm run test:coverage:check       # enforce 100% lines/functions/branches/statements
-
-# Run a single test file. Compile first: the tests load the COMPILED handlers from dist-test,
-# so stale output silently tests old code.
-# `--import ./dist-test/src/__tests__/test-env-preload.js` is REQUIRED: it pins the operator
-# settings (prefill off, fixture-only data dir) that `envio`'s dotenv would otherwise take from
-# `.env`. Without it a test can read the 119 MB production `data/` directory.
-pnpm run test:build && node --import ./dist-test/src/__tests__/test-env-preload.js --test dist-test/src/__tests__/pool-events.test.js
-# Filter by test name:
-node --import ./dist-test/src/__tests__/test-env-preload.js --test --test-name-pattern="colliding" dist-test/src/__tests__/config-events.test.js
+node --import tsx --import ./src/__tests__/test-env-preload.ts --test src/__tests__/pool-events.test.ts
+node --import tsx --import ./src/__tests__/test-env-preload.ts --test --test-name-pattern="colliding" src/__tests__/config-events.test.ts
 ```
 
-The **husky `pre-commit` hook** runs `codegen` → git-diff check → `format:check` → `lint` → `type-check` → enforcing `test:coverage:check`. Coverage is required to remain at 100% lines/functions/branches/statements. CI (`.github/workflows/ci.yml`) runs `format:check`, `lint`, and a source-cleanliness diff. Prod/staging Docker Compose lifecycle lives in the `prod:*` / `staging:*` npm scripts and the `README.md`.
+The Husky pre-commit hook runs codegen, the source cleanliness check, formatting, lint,
+type-checking and coverage. The only handler excluded from coverage in `.c8rc.json`
+is `src/handlers/lp.ts`. CI checks formatting, lint, types, and source cleanliness.
+See `README.md` for production and staging commands.
 
 ## Architecture / concepts that span multiple files
+
+### V3 handler scope
+
+Use `where` in the registration options to filter indexed parameters. Block
+handlers run on every configured chain by default, so narrow their scope with
+`where` when needed. This single-chain project has no block handlers.
+`pnpm run dev` keeps existing data. `pnpm run dev:restart` clears the local database.
 
 ### Always-on two-phase preload execution
 
@@ -61,13 +70,13 @@ Every handler runs **twice per event**: first a concurrent _preload_ pass to dis
 
 ### Dynamic contract registration is forward-only
 
-Handlers register newly discovered contracts via `<Contract>.<Event>.contractRegister(({ event, context }) => context.add<Contract>(address))` (e.g. `PoolAddressesProvider.ProxyCreated → Pool/PoolConfigurator`, `PoolConfigurator.ReserveInitialized → AToken/debt tokens`, `LeaderboardConfig.LPPoolConfigured → LP contracts`, `NFTPartnershipRegistry.PartnershipAdded → PartnerNFT`). A dynamically added contract is indexed **only from the triggering block onward — no backfill.** When history predates the registration event, statically bootstrap the address in `config.yaml`; Envio dedupes on `(contractName, address)`, so the later registration event becomes a harmless no-op. See `docs/isolated-pool-indexing.md`.
+Register new contracts with `indexer.contractRegister({ contract, event }, callback)` and `context.chain.<Contract>.add(address)` (e.g. `PoolAddressesProvider.ProxyCreated → Pool/PoolConfigurator`, `PoolConfigurator.ReserveInitialized → AToken/debt tokens`, `LeaderboardConfig.LPPoolConfigured → LP contracts`, `NFTPartnershipRegistry.PartnershipAdded → PartnerNFT`). A dynamically added contract is indexed **only from the triggering block onward — no backfill.** When history predates the registration event, statically bootstrap the address in `config.yaml`; Envio dedupes on `(contractName, address)`, so the later registration event becomes a harmless no-op.
 
 ⚠️ Envio does **not** dedupe across _different_ contract names. Statically-configured NFT collections (`STATIC_NFT_COLLECTION_ADDRESSES` in `helpers/constants.ts`) must never be re-registered as the dynamic `PartnerNFT`, or each `Transfer` fires two handlers and double-counts NFT balances. Keep that list in sync with the static NFT entries in `config.yaml`.
 
 ### Entity keying (pool-parametric, DRY across markets)
 
-The lending layer is written to support multiple Aave markets from the same handlers. Reserves/positions/points key by `${asset}-${poolId}` (poolId = `PoolAddressesProvider` address) and resolve token roles via per-token `SubToken` rows. This is why the isolated pools — `neverland-pendle-ausd` (shares the AUSD asset with canonical) and `neverland-pendle-shmon` (shares WMON) — coexist without collisions and their lending activity rolls into the **same** leaderboard automatically; scoring never filters by market. Each isolated market's `PoolAddressesProvider` is statically bootstrapped in `config.yaml` because neither is registered in the on-chain registry yet and dynamic registration is forward-only. Regression-pinned by `config-events.test.ts`; runbook in `docs/isolated-pool-indexing.md`.
+The lending layer is written to support multiple Aave markets from the same handlers. Reserves/positions/points key by `${asset}-${poolId}` (poolId = `PoolAddressesProvider` address) and resolve token roles via per-token `SubToken` rows. This is why the isolated pools — `neverland-pendle-ausd` (shares the AUSD asset with canonical) and `neverland-pendle-shmon` (shares WMON) — coexist without collisions and their lending activity rolls into the **same** leaderboard automatically; scoring never filters by market. Each isolated market's `PoolAddressesProvider` is statically bootstrapped in `config.yaml` because neither is registered in the on-chain registry yet and dynamic registration is forward-only. Regression-pinned by `config-events.test.ts`; a new isolated market adds its provider there and to `config.yaml`.
 
 ### Leaderboard / points / settlement
 
@@ -92,4 +101,11 @@ Two different accrual engines run side by side, chosen by pool shape (`isFungibl
 
 ## Testing pattern
 
-Tests run against envio 2.32's native generated `TestHelpers` through the compatibility seam `src/__tests__/v3-test-helpers.ts`, which loads the compiled handlers from `dist-test/` and re-exports `TestHelpers.MockDb.createMockDb()` → `TestHelpers.<Contract>.<Event>.createMockEvent({...})` → `processEvent({ event, mockDb })`. Event metadata (`block`, `logIndex`, `srcAddress`, `transaction`) must be passed nested under `mockEventData`; the native mock ignores those fields at the top level. The MockDb is immutable: every `set`/`delete` returns a new instance, so thread the return value. A handler or its `contractRegister` can be driven directly with a hand-built context via `getRegisteredEventHandler` / `getRegisteredContractRegister`. Tests run from the compiled `dist-test/`, so run `pnpm run test:build` after any source change; stale output silently tests old code.
+`src/__tests__/v3-test-helpers.ts` supplies the in-memory `TestHelpers` adapter.
+It imports the handler modules, then looks up real handlers registered through
+`src/handlers/registry.ts`. Only tests record callbacks (`NEVERLAND_TEST_ENV=1`).
+Use `TestHelpers.MockDb.createMockDb()`, create a mock event, call
+`processEvent({ event, mockDb })`, and inspect the returned database. The adapter
+discards preload writes and applies the sequential pass to a copy. Use `createTestIndexer()` from
+`envio` for native event routing and filter tests, following `envio-routing.test.ts`.
+A full sync is needed to validate chain data and SQL persistence.

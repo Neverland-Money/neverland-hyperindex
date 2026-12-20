@@ -11,11 +11,14 @@ import {
   updateProtocolStatsIncremental,
   updateReserveUsdValues,
 } from '../helpers/protocolAggregation';
-import { getOrCreateProtocolStats } from '../handlers/shared';
+import {
+  getOrCreateProtocolStats,
+  getReserveNormalizedIncome,
+  getReserveNormalizedVariableDebt,
+} from '../handlers/shared';
 import { TestHelpers, type MockDb } from './v3-test-helpers';
 
-import type { handlerContext } from '../../generated';
-
+import type { EvmOnEventContext as handlerContext } from 'envio';
 process.env.ENVIO_ENABLE_EXTERNAL_CALLS = 'false';
 process.env.ENVIO_ENABLE_ETH_CALLS = 'false';
 
@@ -144,41 +147,17 @@ function assertApprox(actual: number, expected: number, epsilon = 1e-6) {
   assert.ok(Math.abs(actual - expected) < epsilon, `expected ${expected} got ${actual}`);
 }
 
-/* -------------------------------------------------------------------------- */
-/* computeRevenueDeltasUsd                                                     */
-/* -------------------------------------------------------------------------- */
-
-test('utilization is borrows over supplies, and zero when nothing is supplied', () => {
-  assertApprox(computeUtilizationRate(50n, 100n), 0.5);
-  assertApprox(computeUtilizationRate(0n, 100n), 0);
-  assertApprox(computeUtilizationRate(100n, 100n), 1);
-
-  // An empty market is 0% utilized rather than a divide-by-zero, and the
-  // incremental accounting can momentarily leave a negative total when the last
-  // position closes — that must not produce a nonsense rate either, on either
-  // side of the division.
+test('utilization is debt over debt plus available cash', () => {
   assert.equal(computeUtilizationRate(0n, 0n), 0);
+  assert.equal(computeUtilizationRate(0n, 100n), 0);
+  assert.equal(computeUtilizationRate(100n, 0n), 1);
+  assertApprox(computeUtilizationRate(30n, 70n), 0.3);
+  assertApprox(computeUtilizationRate(50n, 100n), 1 / 3, 1e-15);
+
+  // Invalid negative amounts are outside the strategy's unsigned domain.
   assert.equal(computeUtilizationRate(10n, -5n), 0);
   assert.equal(computeUtilizationRate(-5n, 100n), 0);
   assert.equal(computeUtilizationRate(-5n, -5n), 0);
-});
-
-test('a market rate is not a reserve rate', () => {
-  // Reserve.utilizationRate divides (totalLiquidity - availableLiquidity) by
-  // totalLiquidity; this divides debt by aToken supply. A flash loan credits
-  // availableLiquidity and totalATokenSupply but not totalLiquidity, so the two
-  // bases diverge and the numbers must never be reconciled against each other.
-  // Same inputs, same scaling, different answer:
-  const totalLiquidity = 1000n;
-  const availableLiquidity = 900n; // 100 borrowed, then a 100 flash-loan credit
-  const reserveRate =
-    Number(((totalLiquidity - availableLiquidity) * 100000000n) / totalLiquidity) / 1e8;
-
-  const debt = 100n;
-  const aTokenSupply = 1100n;
-  assertApprox(reserveRate, 0.1);
-  assertApprox(computeUtilizationRate(debt, aTokenSupply), 100 / 1100);
-  assert.notEqual(reserveRate, computeUtilizationRate(debt, aTokenSupply));
 });
 
 test('revenue deltas convert lifetime token growth into USD', () => {
@@ -467,6 +446,21 @@ test('borrowing raises the stored utilization on both the pool and the protocol'
     ...eventData(1, 9001, ADDRESSES.aTokenA),
   });
   mockDb = await TestHelpers.AToken.Mint.processEvent({ event: supply, mockDb });
+  mockDb = await TestHelpers.Pool.Supply.processEvent({
+    event: TestHelpers.Pool.Supply.createMockEvent({
+      reserve: ADDRESSES.assetA,
+      user: ADDRESSES.user,
+      onBehalfOf: ADDRESSES.user,
+      amount: 1000n * UNIT,
+      mockEventData: {
+        block: supply.block,
+        transaction: supply.transaction,
+        logIndex: (supply.logIndex ?? 0) + 1,
+        srcAddress: ADDRESSES.poolA,
+      },
+    }),
+    mockDb,
+  });
 
   assert.equal(mockDb.entities.PoolStats.get(ADDRESSES.poolA)?.utilizationRate, 0);
   assert.equal(mockDb.entities.ProtocolStats.get('1')?.utilizationRate, 0);
@@ -481,10 +475,29 @@ test('borrowing raises the stored utilization on both the pool and the protocol'
     ...eventData(2, 9002, ADDRESSES.vTokenA),
   });
   mockDb = await TestHelpers.VariableDebtToken.Mint.processEvent({ event: borrow, mockDb });
+  mockDb = await TestHelpers.Pool.Borrow.processEvent({
+    event: TestHelpers.Pool.Borrow.createMockEvent({
+      reserve: ADDRESSES.assetA,
+      user: ADDRESSES.user,
+      onBehalfOf: ADDRESSES.user,
+      amount: 250n * UNIT,
+      mockEventData: {
+        block: borrow.block,
+        transaction: borrow.transaction,
+        logIndex: (borrow.logIndex ?? 0) + 1,
+        srcAddress: ADDRESSES.poolA,
+      },
+    }),
+    mockDb,
+  });
 
   const pool = mockDb.entities.PoolStats.get(ADDRESSES.poolA);
   const protocol = mockDb.entities.ProtocolStats.get('1');
 
+  const reserve = mockDb.entities.Reserve.get(`${ADDRESSES.assetA}-${ADDRESSES.poolA}`);
+  assert.equal(reserve?.availableLiquidity, 750n * UNIT);
+  assert.equal(reserve?.totalCurrentDebt, 250n * UNIT);
+  assertApprox(reserve?.utilizationRate ?? 0, 0.25);
   assertApprox(pool?.utilizationRate ?? 0, 0.25);
 
   // With a single market, the protocol rate must equal that market's rate.
@@ -494,11 +507,11 @@ test('borrowing raises the stored utilization on both the pool and the protocol'
   // so a consumer that derives it by hand gets the same answer.
   assertApprox(
     pool?.utilizationRate ?? 0,
-    computeUtilizationRate(pool?.borrowsE8 ?? 0n, pool?.suppliesE8 ?? 0n)
+    computeUtilizationRate(pool?.borrowsE8 ?? 0n, pool?.availableE8 ?? 0n)
   );
   assertApprox(
     protocol?.utilizationRate ?? 0,
-    computeUtilizationRate(protocol?.borrowsE8 ?? 0n, protocol?.suppliesE8 ?? 0n)
+    computeUtilizationRate(protocol?.borrowsE8 ?? 0n, protocol?.availableE8 ?? 0n)
   );
 
   // The rate is carried into the time series, not just the live row.
@@ -599,6 +612,8 @@ test('a pool row never books a delta the protocol row refused', async () => {
         availableLiquidity: 100n * UNIT,
         totalATokenSupply: 100n * UNIT,
         totalCurrentDebt: 0n,
+        totalScaledDebt: 0n,
+        variableBorrowIndex: RAY,
         lifetimeSuppliersInterestEarned: 5n * UNIT,
         lifetimeReserveFactorAccrued: 1n * UNIT,
       }),
@@ -620,7 +635,10 @@ test('a pool row never books a delta the protocol row refused', async () => {
     },
   } as unknown as handlerContext;
 
-  await updateReserveUsdValues(context, 'reserve', ADDRESSES.assetA, 5000);
+  await updateReserveUsdValues(context, 'reserve', ADDRESSES.assetA, {
+    number: 1,
+    timestamp: 5000,
+  });
 
   assert.equal(poolWrites.length, 0, 'the pool row must not move');
   assert.equal(snapshotWrites.length, 0, 'and no snapshot should be taken for it');
@@ -820,8 +838,26 @@ test('dropping a reserve that was never listed leaves the count alone', async ()
   assert.equal(after.entities.PoolStats.get(LIFECYCLE.provider), undefined);
 });
 
-test('the aToken stub written before the listing does not swallow the count', async () => {
-  let mockDb = seedMarket();
+function closeEpoch(mockDb: MockDb, endTime: number): MockDb {
+  const closed = mockDb.entities.LeaderboardState.set({
+    id: 'current',
+    currentEpochNumber: 1n,
+    isActive: false,
+  });
+  return closed.entities.LeaderboardEpoch.set({
+    id: '1',
+    epochNumber: 1n,
+    startBlock: 1n,
+    startTime: 1000,
+    scheduledStartTime: 1000,
+    scheduledEndTime: endTime,
+    endTime,
+    isActive: false,
+  });
+}
+
+test('the aToken stub has no previous epoch history and does not swallow the listing count', async () => {
+  let mockDb = closeEpoch(seedMarket(), 1090);
 
   // This is the real on-chain order: ConfiguratorLogic.executeInitReserve
   // initializes the aToken proxy — emitting AToken.Initialized — before it
@@ -847,6 +883,7 @@ test('the aToken stub written before the listing does not swallow the count', as
   });
 
   assert.equal(mockDb.entities.PoolStats.get(LIFECYCLE.provider)?.reserveCount, 1);
+  assert.deepEqual(mockDb.entities.ReserveParamsHistoryItem.getAll(), []);
   assert.equal(
     mockDb.entities.Reserve.get(`${LIFECYCLE.asset}-${LIFECYCLE.provider}`)?.isListed,
     true
@@ -869,12 +906,20 @@ test('dropping an unlisted stub is a no-op', async () => {
   assert.equal(mockDb.entities.PoolStats.get(LIFECYCLE.provider), undefined);
 });
 
-test('re-listing a dropped reserve restores the count', async () => {
+test('re-listing a dropped reserve restores the count and preserves the closing indices', async () => {
   let mockDb = seedMarket();
 
   mockDb = await TestHelpers.PoolConfigurator.ReserveInitialized.processEvent({
     event: initReserveEvent(10, 1100),
     mockDb,
+  });
+  const reserveId = `${LIFECYCLE.asset}-${LIFECYCLE.provider}`;
+  const previous = mockDb.entities.Reserve.get(reserveId);
+  assert.ok(previous);
+  mockDb = mockDb.entities.Reserve.set({
+    ...previous,
+    liquidityIndex: 2n * RAY,
+    variableBorrowIndex: 3n * RAY,
   });
   mockDb = await TestHelpers.PoolConfigurator.ReserveDropped.processEvent({
     event: dropReserveEvent(11, 1110),
@@ -882,14 +927,48 @@ test('re-listing a dropped reserve restores the count', async () => {
   });
   assert.equal(mockDb.entities.PoolStats.get(LIFECYCLE.provider)?.reserveCount, 0);
 
-  // The dropped row survives, so the count has to key off the dropped state
-  // rather than row existence or it would never recover.
-  mockDb = await TestHelpers.PoolConfigurator.ReserveInitialized.processEvent({
-    event: initReserveEvent(12, 1120),
+  // The listing resets both indices, even in the same second the epoch closes.
+  for (const endTime of [1105, 1120]) {
+    const relisted = await TestHelpers.PoolConfigurator.ReserveInitialized.processEvent({
+      event: initReserveEvent(12, 1120),
+      mockDb: closeEpoch(mockDb, endTime),
+    });
+    assert.equal(relisted.entities.PoolStats.get(LIFECYCLE.provider)?.reserveCount, 1);
+    const snapshot = relisted.entities.ReserveParamsHistoryItem.get(`epochEnd:1:${reserveId}`);
+    assert.equal(snapshot?.timestamp, endTime);
+    assert.equal(snapshot?.liquidityIndex, 2n * RAY);
+    assert.equal(snapshot?.variableBorrowIndex, 3n * RAY);
+    assert.equal(relisted.entities.Reserve.get(reserveId)?.liquidityIndex, 0n);
+  }
+});
+
+test('a configuration change in the closing second projects the closing indices', async () => {
+  let mockDb = await TestHelpers.PoolConfigurator.ReserveInitialized.processEvent({
+    event: initReserveEvent(10, 1100),
+    mockDb: seedMarket(),
+  });
+  const reserveId = `${LIFECYCLE.asset}-${LIFECYCLE.provider}`;
+  const listed = mockDb.entities.Reserve.get(reserveId);
+  assert.ok(listed);
+  const reserve = {
+    ...listed,
+    liquidityIndex: RAY,
+    liquidityRate: RAY / 10n,
+    variableBorrowIndex: RAY,
+    variableBorrowRate: RAY / 10n,
+  };
+  mockDb = closeEpoch(mockDb.entities.Reserve.set(reserve), 1120);
+
+  // Unlike a rate update, a configuration change supplies no indices of its own.
+  mockDb = await TestHelpers.PoolConfigurator.ReserveActive.processEvent({
+    event: reserveActiveEvent(11, 1120, true),
     mockDb,
   });
-
-  assert.equal(mockDb.entities.PoolStats.get(LIFECYCLE.provider)?.reserveCount, 1);
+  const snapshot = mockDb.entities.ReserveParamsHistoryItem.get(`epochEnd:1:${reserveId}`);
+  assert.equal(snapshot?.timestamp, 1120);
+  assert.ok(getReserveNormalizedIncome(reserve, 1120) > RAY);
+  assert.equal(snapshot?.liquidityIndex, getReserveNormalizedIncome(reserve, 1120));
+  assert.equal(snapshot?.variableBorrowIndex, getReserveNormalizedVariableDebt(reserve, 1120));
 });
 
 test('reactivating a dropped reserve restores the count', async () => {
