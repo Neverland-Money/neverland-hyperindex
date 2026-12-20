@@ -19,6 +19,8 @@ Runtime is Node **26.15.1** (`.nvmrc`), package manager **pnpm 10**, Envio **3.2
   [ops image prerequisite](#ops-image-prerequisite) first.
 - **Standalone V3 installation** — use the [routine update](#routine-v3-update)
   only if the schema, stored data and service configuration remain compatible.
+- **Envio hosted service** — an alternative to self-hosting; see
+  [Envio hosted service](#envio-hosted-service).
 
 The indexer container uses `node:26.15.1-trixie-slim`. Envio's native addon needs glibc, so
 Alpine (musl) images fail at codegen. The container installs `curl` for the healthcheck and the
@@ -32,6 +34,30 @@ any V2 migration or V3 update through `bluegreen.sh`, the indexer service there 
 glibc image `node:26.15.1-trixie-slim` and install `curl` with `apt-get`, as
 `docker-compose.prod.yml` does. An Alpine image fails at codegen; see
 [troubleshooting](#6-troubleshooting).
+
+### Stack and endpoints
+
+`docker-compose.prod.yml` runs four services on the internal `hyperindex` network:
+
+- **PostgreSQL 16** (`neverland-postgres`) stores the indexed data in the `postgres_data` volume.
+- **Hasura GraphQL Engine v2.36.0** (`neverland-hasura`) serves the GraphQL API. Requests
+  without credentials use the read-only `public` role.
+- **Envio indexer** (`neverland-indexer`) processes events and writes the entities.
+- **Cloudflare Tunnel** (`neverland-cloudflared`) publishes Hasura. It is opt-in; see
+  [public access](#public-access-through-cloudflare-tunnel).
+
+Production publishes no Postgres or Hasura port on the host. The tunnel reaches Hasura at
+`http://hasura:8080`, and only the metrics port is bound, to `127.0.0.1`. Use
+`pnpm run prod:db` for a `psql` shell and `pnpm run prod:health` to check Hasura from the
+indexer container. `pnpm run prod:up:local` starts Postgres, Hasura and the indexer without the
+tunnel. The [staging stack](#staging) publishes its services on `127.0.0.1`.
+
+| Service        | Production                                   | Staging                            |
+| -------------- | -------------------------------------------- | ---------------------------------- |
+| GraphQL API    | `http://hasura:8080/v1/graphql` (internal)   | `http://127.0.0.1:8081/v1/graphql` |
+| Hasura console | `/console` through the tunnel (admin secret) | `http://127.0.0.1:8081/console`    |
+| Metrics        | `http://127.0.0.1:9090/metrics`              | `http://127.0.0.1:9091/metrics`    |
+| PostgreSQL     | `postgres:5432` (internal)                   | `127.0.0.1:5433`                   |
 
 ---
 
@@ -163,18 +189,58 @@ Copy `.env.production` to `.env` and fill in secrets. Only `environment:` entrie
 `docker-compose.prod.yml` reach the container — **there is no `env_file`**, so a variable in
 `.env` that is not listed in the compose `environment:` block does nothing.
 
-| variable                      | value            | note                                     |
-| ----------------------------- | ---------------- | ---------------------------------------- |
-| `ENVIO_API_TOKEN`             | *(secret)*       | required; HyperSync access               |
-| `CLOUDFLARE_TUNNEL_TOKEN`     | *(secret)*       | only for `prod:up:tunnel`                |
-| `POSTGRES_PASSWORD`           | *(secret)*       |                                          |
-| `HASURA_ADMIN_SECRET`         | *(secret)*       |                                          |
-| `PREFILL_HISTORIC_EPOCHS`     | `true`           | default; see above                       |
-| `PREFILL_DATA_DIR`            | `/app/data`      | absolute, never empty                    |
-| `ENVIO_ENABLE_EXTERNAL_CALLS` | `false`          | handlers are event-only; do not enable   |
-| `ENVIO_ENABLE_ETH_CALLS`      | `false`          | Monad nodes cannot serve archive state   |
-| `LOG_LEVEL`                   | `info`           |                                          |
-| `METRICS_PORT`                | `9090`           | bound to 127.0.0.1 only                  |
+| variable                      | value                                | note                                        |
+| ----------------------------- | ------------------------------------ | ------------------------------------------- |
+| `ENVIO_API_TOKEN`             | *(secret)*                           | required; HyperSync access                  |
+| `CLOUDFLARE_TUNNEL_TOKEN`     | *(secret)*                           | only for `prod:up:tunnel`                   |
+| `POSTGRES_USER`               | `postgres`                           | compose default                             |
+| `POSTGRES_PASSWORD`           | *(secret)*                           |                                             |
+| `POSTGRES_DB`                 | `envio`                              | compose default; staging appends `_staging` |
+| `HASURA_ADMIN_SECRET`         | *(secret)*                           |                                             |
+| `RPC_URL_143`                 | `https://rpc-mainnet.monadinfra.com` | compose default; see below                  |
+| `PREFILL_HISTORIC_EPOCHS`     | `true`                               | default; see above                          |
+| `PREFILL_DATA_DIR`            | `/app/data`                          | absolute, never empty                       |
+| `ENVIO_ENABLE_EXTERNAL_CALLS` | `false`                              | handlers are event-only; do not enable      |
+| `ENVIO_ENABLE_ETH_CALLS`      | `false`                              | Monad nodes cannot serve archive state      |
+| `LOG_LEVEL`                   | `info`                               | `debug` helps diagnose slow syncs           |
+| `METRICS_PORT`                | `9090`                               | bound to 127.0.0.1 only                     |
+| `DEBUG_LP_POINTS`             | `false`                              | verbose LP point tracing                    |
+
+`.env.example` documents every variable with its default. Deployments on Envio's hosted service
+set their variables in the Envio dashboard instead of `.env`; see
+[Envio hosted service](#envio-hosted-service).
+
+### Local development
+
+For `pnpm run dev`, copy `.env.example` to `.env`. Envio starts and manages the local Postgres
+and Hasura, so the database settings can stay at their defaults.
+
+- `ENVIO_API_TOKEN` grants HyperSync access. Local development can rely on the Envio CLI login
+  instead; self-hosted deployments need the token.
+- `RPC_URL_143` is read by the compose files. Configure new V3 RPC sources with `chains[].rpc`
+  in `config.yaml` instead.
+- `ENVIO_TUI=false` disables the terminal UI in noninteractive runs.
+- `LOG_LEVEL` and `METRICS_PORT` control logging and the metrics port.
+- `DEBUG_LP_POINTS=true` enables verbose LP point tracing.
+- `ENVIO_ENABLE_EXTERNAL_CALLS` (the master gate for external reads) and `ENVIO_ENABLE_ETH_CALLS`
+  (`eth_call` reads, which also needed the master gate) both default to `false`.
+  `shouldUseEthCalls()` in `src/handlers/shared.ts` returns `false`, so handlers stay event-only
+  whatever these are set to.
+
+### Keeper backfill floor
+
+The current handlers apply every `LeaderboardKeeper` settlement in full and read neither
+variable below. `src/handlers/leaderboardKeeper.ts` explains why the earlier
+`ENVIO_LEADERBOARD_LIVE_EPOCH` backfill gate was removed. `scripts/compare-leaderboard-parity.ts`
+reads `ENVIO_KEEPER_FINAL_ONLY_FROM_EPOCH`, or `PARITY_PROPOSED_FINAL_ONLY_FLOOR`, as a proposed
+floor and checks the coverage condition below.
+
+`ENVIO_KEEPER_FINAL_ONLY_FROM_EPOCH` is disabled when empty. A malformed non-empty value fails
+loudly, and the floor must never be backdated merely because a Tide is closed. Enable it only
+when every Tide from that floor forward has an archived ceremony manifest proving that every
+active-phase raw Keeper user appears both in the manifest users and in the indexed
+`UserEpochFinalization` rows after replay. Replays under the removed gate also set
+`ENVIO_LEADERBOARD_LIVE_EPOCH` to the current live Tide.
 
 ---
 
@@ -346,6 +412,19 @@ pnpm run prod:up                            # postgres + hasura + indexer
 pnpm run prod:up:tunnel                     # add the public Cloudflare tunnel
 ```
 
+Then [verify the deploy](#5-verify-a-deploy).
+
+### Public access through Cloudflare Tunnel
+
+1. Create a tunnel in the Cloudflare Zero Trust dashboard (Networks → Tunnels).
+2. Route the tunnel's public hostname to `http://hasura:8080`.
+3. Set `CLOUDFLARE_TUNNEL_TOKEN` in `.env`.
+4. Start it with `pnpm run prod:up:tunnel`.
+
+The `cloudflared` service belongs to the `tunnel` Compose profile, so a bare `prod:up` or
+`docker compose up -d` never opens a public tunnel. Follow its logs with
+`pnpm run prod:logs:cloudflared`.
+
 ### Routine V3 update
 
 Use this only for a standalone `docker-compose.prod.yml` stack that can reuse its
@@ -357,7 +436,8 @@ pnpm run prod:update
 ```
 
 This runs `git pull` and recreates only the `indexer` service. It applies changes
-to the image and environment while preserving named volumes. Use
+to the image and environment while preserving named volumes. Follow the startup with
+`pnpm run prod:logs:indexer`. Use
 `prod:restart:indexer` only when the image and container settings, including
 values from `.env`, are unchanged.
 
@@ -374,6 +454,49 @@ pnpm run prod:resync        # docker compose down -v && up -d
 `down -v` deletes the Postgres volume. There is no undo. With prefill on, a resync preserves
 the scores in the committed Tide files and recomputes subsequent Tides. With prefill off,
 it recomputes every Tide.
+
+### Persistent data, backup and restore
+
+The production stack keeps its state in named Docker volumes, which Compose prefixes with the
+project name:
+
+- `postgres_data` — database files
+- `node_modules` — cached dependencies
+- `pnpm_store` — pnpm package cache
+
+`pnpm run prod:db:backup` writes `backup-<timestamp>.sql` with `pg_dump`. To restore a dump:
+
+```bash
+cat backup.sql | docker exec -i neverland-postgres psql -U postgres envio
+```
+
+### Staging
+
+`docker-compose.staging.yml` runs a separate stack for testing before a production deploy. It
+mounts the same checkout but uses its own database (`envio_staging`), volumes and network, and
+publishes Postgres, Hasura and metrics on `127.0.0.1`; see
+[stack and endpoints](#stack-and-endpoints).
+
+```bash
+pnpm run staging:up       # start the staging stack
+pnpm run staging:status   # service status
+pnpm run staging:logs     # follow the staging indexer
+pnpm run staging:health   # Hasura reachable from the staging indexer
+pnpm run staging:down     # stop staging and DELETE its database volume (down -v)
+```
+
+### Envio hosted service
+
+Production runs on the self-hosted stack above. Envio's hosted service is an alternative:
+
+1. **Connect the repository.** Install the Envio Deployments GitHub App, then select the
+   repository and its deployment branch.
+2. **Configure environment variables** in the Envio dashboard, prefixed with `ENVIO_`. Hosted
+   deployments read the dashboard, not `.env`. `ENVIO_API_TOKEN` is provided automatically.
+3. **Deploy.** A push to the configured deployment branch triggers a deployment.
+4. **Monitor** deployment status in the Envio Explorer, with logs and sync status in real time.
+   Set up alerts for failures or performance issues, and use IP allowlisting for additional
+   security.
 
 ---
 
@@ -416,6 +539,20 @@ curl -s https://monad.hypersync.xyz/height
 | `apt-get` / `pnpm install` fails in container | host network/DNS/MTU issue on the docker network | check the bridge network can reach the internet |
 | codegen fails with `Error loading shared library ld-linux-x86-64.so.2` | Alpine (musl) image; Envio's addon needs glibc | use the Debian image from `docker-compose.prod.yml` |
 | Hasura unhealthy after resync | metadata references dropped tables | restart hasura after the indexer has created the schema |
+| indexer not starting | Hasura or Postgres unhealthy, or a startup error | run the diagnostics below |
+| slow sync | `ENVIO_API_TOKEN` missing or wrong, slow RPC, or host limits | check the token, RPC latency and CPU, RAM and disk I/O; look for bottlenecks with `LOG_LEVEL=debug` |
+| out of memory | Docker memory limit too low | raise the limit (Docker Desktop: Settings → Resources); watch `envio_source_request_total` by method and tune `block_throttle` for head batching |
+| handlers fall behind | batches too large for the handler work | lower `full_batch_size` in `config.yaml` (Envio default 5,000) and optimize the handler |
+| missing data after a deploy | start block after the first event, contract missing from `config.yaml`, forward-only dynamic registration, or handler logic | check `start_block` and the contract entry; statically bootstrap addresses whose history predates their registration event; review the handler |
+| local `pnpm run dev` fails | wrong Node or pnpm version, Docker not running, or `.env` misconfigured | `nvm use`; use the pnpm version in `package.json#packageManager`; start Docker; compare `.env` with `.env.example` |
+
+Diagnostics for a production indexer that does not start:
+
+```bash
+pnpm run prod:logs:tail                                  # last 100 indexer log lines
+docker compose -f docker-compose.prod.yml ps hasura      # Hasura healthy?
+docker exec neverland-postgres psql -U postgres -d envio -c "SELECT 1"   # database reachable?
+```
 
 ---
 

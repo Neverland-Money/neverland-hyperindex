@@ -1,510 +1,287 @@
-# Neverland HyperIndex
+<p>
+  <a id="readme-top"></a>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/hero-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/hero-light.svg">
+    <img src=".github/assets/hero-light.svg" alt="Neverland HyperIndex: the Envio indexer for Neverland on Monad, with the Neverland stars and a schematic GraphQL query panel" width="100%">
+  </picture>
+</p>
 
-HyperIndex for Neverland Protocol. This indexer tracks lending, rewards, NFT partnerships, leaderboards, and protocol configuration events to power analytics and product surfaces.
+<p>
+  <a href="./README.md"><img src="https://img.shields.io/badge/Neverland%20HyperIndex-v2.0.0%20%C2%B7%20Envio%203.21%20%C2%B7%20Monad%20143-1C4192?style=for-the-badge&labelColor=4B1F7A" alt="Neverland HyperIndex v2.0.0 · Envio 3.21 · Monad 143"></a>
+</p>
 
-## Overview
+<p>
+  <img src="https://img.shields.io/badge/TypeScript-%234B1F7A.svg?style=for-the-badge&logo=typescript&logoColor=white" height="22" alt="TypeScript"/>
+  <img src="https://img.shields.io/badge/GraphQL-%234B1F7A.svg?style=for-the-badge&logo=graphql&logoColor=white" height="22" alt="GraphQL"/>
+  <img src="https://img.shields.io/badge/Hasura-%234B1F7A.svg?style=for-the-badge&logo=hasura&logoColor=white" height="22" alt="Hasura"/>
+  <img src="https://img.shields.io/badge/PostgreSQL-%234B1F7A.svg?style=for-the-badge&logo=postgresql&logoColor=white" height="22" alt="PostgreSQL"/>
+  <br>
+  <img src="https://img.shields.io/badge/Node.js-%234B1F7A.svg?style=for-the-badge&logo=node.js&logoColor=white" height="22" alt="Node.js"/>
+  <img src="https://img.shields.io/badge/pnpm-%234B1F7A.svg?style=for-the-badge&logo=pnpm&logoColor=white" height="22" alt="pnpm"/>
+  <img src="https://img.shields.io/badge/Docker-%234B1F7A.svg?style=for-the-badge&logo=docker&logoColor=white" height="22" alt="Docker"/>
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/License-BUSL--1.1-1C4192?style=for-the-badge&labelColor=4B1F7A" height="22" alt="License: BUSL-1.1"/></a>
+</p>
 
-The Neverland indexer provides real-time data aggregation for the Neverland DeFi protocol, including:
+<p>
+  <a href="#what-it-indexes"><b>Data</b></a> ·
+  <a href="#how-it-works"><b>How it works</b></a> ·
+  <a href="#query-the-data"><b>Query</b></a> ·
+  <a href="#quick-start"><b>Quick start</b></a> ·
+  <a href="#development"><b>Development</b></a> ·
+  <a href="#documentation"><b>Docs</b></a> ·
+  <a href="#license-and-notices"><b>License</b></a>
+</p>
 
-- **Lending Protocol**: Track supplies, borrows, interest rates, and reserve dynamics
-- **Tokenomics**: Monitor DUST token emissions, veDUST voting escrow locks, and governance power
-- **Rewards System**: Monitor reward distributions, emission schedules, and configuration history
-- **NFT Partnerships**: Index partnership NFTs with static boost and geometric decay multipliers
-- **Leaderboard**: Track user points, rankings, and competitive metrics
-- **Protocol Configuration**: Capture parameter updates and governance changes
+The Envio HyperIndex indexer for Neverland on Monad: lending markets, DUST and veDUST, Tides and leaderboard points, NFT partnerships, LP points, and the profile shop.
 
-## Architecture
+This repository contains the event configuration, GraphQL schema and TypeScript handlers that turn Neverland's on-chain events on Monad mainnet (chain 143) into queryable data. The indexer writes to PostgreSQL, and Hasura serves the result as a GraphQL API for analytics and product surfaces such as markets, charts, positions and the leaderboard.
 
-Built with [Envio HyperIndex](https://www.envio.dev/), this indexer leverages:
+## What it indexes
 
-- **HyperSync**: Up to 2000x faster blockchain data access
-- **PostgreSQL**: Reliable data storage with full query capabilities
-- **GraphQL API**: Real-time querying interface for frontend applications
-- **TypeScript**: Type-safe handlers and generated bindings
+| Area                      | What you can query                                                                                                                                                                                                                            |
+| ------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Lending markets           | Reserves, rates, caps and E-Mode; supplies, withdrawals, borrows, repayments, liquidations and flash loans; each user's positions. Covers the markets in Neverland's on-chain registry and the isolated Pendle AUSD and Pendle shMON markets. |
+| Market and protocol stats | TVL, supplies, borrows, utilization and revenue per market and for the whole protocol, with time series, a per-reserve transaction feed and hourly rate history.                                                                              |
+| DUST and veDUST           | DUST transfers, veDUST locks with merges, splits and withdrawals, revenue rewards, emissions, self-repaying loans and user vaults.                                                                                                            |
+| Tides and points          | Leaderboard epochs (Tides), each user's points by source, voting-power tiers, multipliers, Keeper settlements and lifetime totals.                                                                                                            |
+| NFT partnerships          | Partner collections, holdings and their static or decaying boosts, plus special-edition boosts.                                                                                                                                               |
+| LP points                 | LP positions, in-range status, and pool fee and volume stats across the Uniswap V3, Uniswap V2 and Balancer AutoRange eras.                                                                                                                   |
+| Profile shop              | Shop items and prices, purchases, gifts and each user's inventory.                                                                                                                                                                            |
 
-## Requirements
+> [!TIP]
+> Send queries to the public endpoint at `https://index.neverland.money/v1/graphql`, or [run the indexer locally](#quick-start) and explore the data in the Hasura console.
 
-- Node.js 26.15.1 (see `.nvmrc`)
-- pnpm 10 (use the version pinned by `packageManager` in `package.json`)
-- Docker Desktop (for local development only)
+## How it works
 
-## Quickstart
+```mermaid
+flowchart LR
+  chain["Monad<br/>Neverland contracts"]
+  hypersync["HyperSync<br/>event stream"]
+  subgraph indexer [Indexer]
+    direction TB
+    config["config.yaml<br/>contracts and events"]
+    handlers["TypeScript handlers<br/>positions, points, aggregates"]
+  end
+  postgres["PostgreSQL<br/>schema.graphql entities"]
+  hasura["Hasura<br/>GraphQL API"]
+  clients["Apps, dashboards<br/>and your queries"]
+  chain --> hypersync
+  hypersync --> handlers
+  config --> handlers
+  handlers --> postgres
+  postgres --> hasura
+  hasura --> clients
 
-### Local Development
-
-```bash
-# Install dependencies
-pnpm install
-
-# Start local dependencies (Postgres and Hasura)
-pnpm run local:docker:up
-
-# Generate types and bindings
-pnpm run codegen
-
-# Start the indexer in development mode
-pnpm run dev
+  classDef step fill:#12002C,stroke:#862FE2,stroke-width:2px,color:#F5F5F7
+  class chain,hypersync,config,handlers,postgres,hasura,clients step
+  style indexer fill:none,stroke:#862FE2,stroke-width:1.5px,stroke-dasharray:4 3,color:#862FE2
+  linkStyle default stroke:#862FE2,stroke-width:2px
 ```
 
-### Environment Setup
+Envio's HyperSync streams the events that `config.yaml` lists; Envio cites it as up to 2000x faster than standard RPC. The handlers in `src/handlers/` turn each event into the entities defined in `schema.graphql`, Envio writes them to PostgreSQL, and Hasura generates the GraphQL API from those tables.
 
-Create a `.env` file in the project root (see `.env.example`):
+The handlers read events only, never live contract state, because Monad full nodes cannot serve archive-style historic state. New markets, tokens, LP pools and partner collections are picked up from on-chain registration events. Every reserve and position is keyed by asset and market, so the isolated Pendle markets share assets with the main market without collisions, and activity in every market counts toward the same leaderboard.
 
-```bash
-# Required for HyperSync access (self-hosted only)
-ENVIO_API_TOKEN=your-envio-api-token
+Settled Tides 1–11 load from committed files in `data/`, so a rebuild keeps their published scores, and later Tides are computed from events. [Deployment](./DEPLOYMENT.md#2-prefill-with-or-without) explains this prefill, and [AGENTS.md](./AGENTS.md) covers the handler architecture.
 
-# Optional: Custom RPC endpoint used by the current docker-compose files.
-# HyperIndex V3 RPC sources should otherwise be configured in config.yaml.
-# RPC_URL_143=https://rpc-mainnet.monadinfra.com
+## Query the data
 
-# Optional: Envio runtime settings
-# ENVIO_TUI=false
+| Endpoint               | URL                                        |
+| ---------------------- | ------------------------------------------ |
+| Production             | `https://index.neverland.money/v1/graphql` |
+| Local (`pnpm run dev`) | `http://localhost:8080/v1/graphql`         |
 
-# Optional: Logging
-# LOG_LEVEL=debug
-# METRICS_PORT=9090
+Send a GraphQL `POST` request; requests without credentials use Hasura's read-only `public` role. A few conventions apply throughout:
 
-# Optional: External read controls (both default off)
-# ENVIO_ENABLE_EXTERNAL_CALLS=true  # master gate for all external calls
-# ENVIO_ENABLE_ETH_CALLS=true       # opt-in to eth_call reads (also requires above)
+- Every entity in [`schema.graphql`](./schema.graphql) is a root query field, with `<Entity>_by_pk(id:)` for a single row. Filter with `where`, sort with `order_by`, and page with `limit` and `offset`. The production API has no `_aggregate` fields, so count rows on the client.
+- Addresses are lowercase hex strings. A market's ID is its `PoolAddressesProvider` address, a reserve is `<asset>-<market>`, a user's Tide stats are `<user>:<tide>`, and an NFT holding is `<user>:<collection>`. Singletons use fixed IDs: `ProtocolStats` is `"1"`, `LeaderboardState` and `NFTMultiplierConfig` are `"current"`, and `LeaderboardConfig` is `"global"`.
+- `BigInt` fields arrive as JSON numbers that can exceed JavaScript's safe integer range, so parse responses with a big-number-aware JSON parser before doing math.
+- `*Usd` fields are floats in US dollars. `*E8` fields and the LP USD fields (`valueUsd`, `totalValueUsd`, `volumeUsd24h`, `feesUsd24h`) are USD × 10⁸. Points use 18 decimals, `*Bps` multipliers use 10,000 = 1x, and rates such as `liquidityRate` and `*Ray` fields are annual rates in ray (10²⁷). Token amounts are raw units of the token's `decimals`, and timestamps are Unix seconds.
 
-# Optional: LP debug logging
-# DEBUG_LP_POINTS=true
-```
-
-> **Note**: For production deployments to Envio's hosted service, environment variables are configured through the Envio dashboard instead of a `.env` file.
-
-### Historical Keeper backfills
-
-`ENVIO_KEEPER_FINAL_ONLY_FROM_EPOCH` is disabled when empty. A malformed non-empty
-value fails loudly, and the floor must never be backdated merely because a Tide
-is closed. Enable it only when every Tide from that floor forward has an archived
-ceremony manifest proving that every active-phase raw Keeper user appears both in
-the manifest users and in the indexed `UserEpochFinalization` rows after replay.
-Set `ENVIO_LEADERBOARD_LIVE_EPOCH` to the current live Tide for the same replay.
-
-## Common Scripts
-
-### Development Commands
-
-- `pnpm run codegen`: Generate Envio bindings and types from schema and config
-- `pnpm run dev`: Run the local indexer with hot reload and keep its existing database
-- `pnpm run dev:restart`: Clear local state and reindex from scratch
-- `pnpm run start`: Start the indexer in production mode
-- `pnpm run stop`: Stop the local environment and remove its database
-- `pnpm run local:docker:up`: Start local Postgres and Hasura for development
-- `pnpm run local:docker:down`: Stop local Postgres and Hasura
-
-### Code Quality
-
-Biome formats TypeScript under `src/`, ABI JSON, and root JSON and YAML files.
-It lints TypeScript across the repository, including `scripts/`. The configuration
-in `biome.json` excludes generated bindings, build output and lockfiles.
-
-| Command | Purpose |
-| --- | --- |
-| `pnpm run format` | Apply Biome formatting |
-| `pnpm run format:check` | Check formatting without writing files |
-| `pnpm run lint` | Check TypeScript with Biome |
-| `pnpm run lint:fix` | Apply safe Biome lint fixes |
-| `pnpm run type-check` | Regenerate Envio bindings and run the TypeScript compiler |
-
-### Testing
-
-Run `pnpm run codegen` after changing the schema or config. Envio writes project
-types to `.envio/types.d.ts`. Import types from `envio` and register events through
-`src/handlers/registry.ts`. The test adapter in `src/__tests__/v3-test-helpers.ts`
-runs those handlers against in-memory snapshots. The native routing tests in
-`src/__tests__/envio-routing.test.ts` use [Envio's `createTestIndexer()`](https://docs.envio.dev/docs/HyperIndex/testing)
-under `node:test` to simulate same-block discovery and indexed topic filters.
-Use a full local sync to validate SQL persistence and data parity.
-
-For one file, load the test environment before the handlers so production prefill
-settings cannot affect the fixtures.
-
-```bash
-node --import tsx --import ./src/__tests__/test-env-preload.ts --test src/__tests__/pool-events.test.ts
-```
-
-- `pnpm run test:build`: Type-check handlers and tests without emitting files
-- `pnpm run test`: Run the TypeScript tests directly with Node and `tsx`
-- `pnpm run test:coverage`: Generate coverage report
-- `pnpm run test:coverage:check`: Enforce 100% lines/functions/branches/statements
-
-## Project Structure
-
-```
-neverland-hyperindex/
-├── .github/                        # GitHub workflows and templates
-├── .husky/                         # Git hooks
-├── abis/                           # Contract ABIs
-│   ├── helpers/                    # Utility contract ABIs
-│   ├── leaderboard/                # Leaderboard contract ABIs
-│   └── lending/                    # Lending protocol ABIs
-├── src/
-│   ├── __tests__/                  # Test suite (unit/integration/e2e)
-│   ├── handlers/                   # Event handlers
-│   │   ├── config.ts               # Protocol configuration events
-│   │   ├── dustlock.ts             # Dust lock events
-│   │   ├── leaderboard.ts          # Leaderboard and points events
-│   │   ├── leaderboardKeeper.ts    # Leaderboard keeper/settlement events
-│   │   ├── lp.ts                   # LP position tracking (Uniswap V3)
-│   │   ├── nft.ts                  # NFT partnership events
-│   │   ├── pool.ts                 # Lending protocol events
-│   │   ├── rewards.ts              # Rewards distribution events
-│   │   ├── shared.ts               # Shared handler utilities
-│   │   └── tokenization.ts         # Tokenization events
-│   ├── helpers/                    # Shared utilities
-│   │   ├── constants.ts            # Constant values
-│   │   ├── entityHelpers.ts        # Database entity helpers
-│   │   ├── leaderboard.ts          # Leaderboard calculation logic
-│   │   ├── math.ts                 # Mathematical operations (ray/wad)
-│   │   ├── points.ts               # Points calculation logic
-│   │   ├── protocolAggregation.ts  # Protocol-level aggregations
-│   │   ├── uniswapV3.ts            # Uniswap V3 math helpers
-│   │   └── viem.ts                 # Viem utilities
-│   └── types/                      # TypeScript type definitions
-│       └── shims.d.ts              # Type shims
-├── .env.example                    # Environment variables template
-├── .gitignore                      # Git ignore file
-├── LICENSE                         # License file
-├── README.md                       # Project documentation
-├── config.yaml                     # Indexer configuration
-├── package.json                    # Project dependencies and scripts
-├── pnpm-workspace.yaml             # pnpm workspace configuration
-├── schema.graphql                  # GraphQL schema definition
-└── tsconfig.json                   # TypeScript configuration
-```
-
-## Configuration
-
-### Network Configuration
-
-Envio **3.21.0** reads `chains` in `config.yaml`. On Monad (143), `block_throttle: 10`
-waits for ten new blocks before fetching near head. Catch-up can span larger ranges.
-A fixed `end_block` flushes the last partial range. Throughput and requests per minute
-still vary with block time, reorgs and contract discovery. See [deployment](DEPLOYMENT.md)
-for patch retirement and verification.
-
-The indexer is configured to track Neverland Protocol on Monad. Update `config.yaml` to:
-
-- Add new contracts or events
-- Adjust start blocks, batch sizes, and reorg depth
-- Configure multiple networks (for multichain support)
-- Add `chains[].rpc` fallback or realtime sources when needed
-
-### Schema Updates
-
-When modifying `schema.graphql`:
-
-1. Run `pnpm run codegen` to regenerate types
-2. Update handlers to use new entities
-3. Run tests to ensure compatibility
-
-## Deployment
-
-### Envio Hosted Service (Recommended)
-
-1. **Connect GitHub Repository**
-   - Install the Envio Deployments GitHub App
-   - Select your repository and configure deployment branch
-
-2. **Configure Environment Variables**
-   - Navigate to the Envio dashboard
-   - Add required environment variables (prefixed with `ENVIO_`)
-   - No need for `ENVIO_API_TOKEN` - provided automatically
-
-3. **Deploy**
-
-   ```bash
-   git push origin main  # Triggers automatic deployment
-   ```
-
-4. **Monitor**
-   - View deployment status in the Envio Explorer
-   - Check logs and sync status in real-time
-
-### Self-Hosting
-
-For an existing V2 deployment, follow the [V3 migration runbook](DEPLOYMENT.md#migrate-from-v2-to-v3)
-before pulling this release. Replay into a separate checkout with an empty database
-and isolated Hasura metadata. Keep V2 serving until validation and cutover.
-
-#### Architecture
-
-The self-hosted stack includes:
-
-- **PostgreSQL 16**: Data storage with persistent volumes
-- **Hasura GraphQL Engine**: Auto-generated GraphQL API layer
-- **Envio Indexer**: Event processing and data aggregation
-- **Cloudflare Tunnel** (optional): Secure external access without exposing ports
-
-#### Quick Start for a New Installation
-
-Use these commands only for an empty stack. Running them on the active V2
-checkout would reuse its database and Hasura metadata.
-
-1. **Create environment file** (`.env`):
-
-```bash
-# Required
-ENVIO_API_TOKEN=your-envio-api-token
-
-# Database credentials
-POSTGRES_USER=postgres
-POSTGRES_PASSWORD=your-secure-password
-POSTGRES_DB=envio
-
-# Hasura admin secret
-HASURA_ADMIN_SECRET=your-admin-secret
-
-# RPC endpoint (optional, defaults to public Monad RPC)
-# This is consumed by the current docker-compose files. Prefer config.yaml
-# `chains[].rpc` for new HyperIndex V3 RPC source configuration.
-RPC_URL_143=https://rpc-mainnet.monadinfra.com
-
-# Cloudflare Tunnel token (optional, for external access)
-CLOUDFLARE_TUNNEL_TOKEN=your-tunnel-token
-
-# Optional: Feature flags
-ENVIO_ENABLE_EXTERNAL_CALLS=false
-ENVIO_ENABLE_ETH_CALLS=false
-DEBUG_LP_POINTS=false
-
-# Optional: Logging
-LOG_LEVEL=info
-METRICS_PORT=9090
-```
-
-2. **Deploy production stack**:
-
-```bash
-docker compose -f docker-compose.prod.yml up -d
-```
-
-3. **Verify deployment**:
-
-```bash
-# Check service health
-docker compose -f docker-compose.prod.yml ps
-
-# View logs
-docker compose -f docker-compose.prod.yml logs -f indexer
-
-# Access Hasura console (local only)
-open http://localhost:8080/console
-```
-
-#### Staging Environment
-
-For testing before production deployment:
-
-```bash
-# Deploy staging (uses separate database and ports)
-docker compose -f docker-compose.staging.yml up -d
-
-# Staging runs on:
-# - PostgreSQL: port 5433
-# - Hasura: port 8081
-# - Metrics: port 9091
-```
-
-#### Service Endpoints
-
-**Production:**
-
-- GraphQL API: `http://localhost:8080/v1/graphql`
-- Hasura Console: `http://localhost:8080/console`
-- Metrics: `http://localhost:9090`
-- PostgreSQL: `localhost:5432`
-
-**Staging:**
-
-- GraphQL API: `http://localhost:8081/v1/graphql`
-- Hasura Console: `http://localhost:8081/console`
-- Metrics: `http://localhost:9091`
-- PostgreSQL: `localhost:5433`
-
-#### External Access with Cloudflare Tunnel
-
-For secure public access without exposing ports:
-
-1. Create a Cloudflare Tunnel in your Cloudflare dashboard
-2. Configure tunnel to route to `http://hasura:8080`
-3. Add `CLOUDFLARE_TUNNEL_TOKEN` to `.env`
-4. Tunnel automatically starts with the stack
-
-#### Persistent Data
-
-Data is stored in Docker volumes:
-
-- `postgres_data`: Database files
-- `node_modules`: Cached dependencies
-- `pnpm_store`: pnpm package cache
-
-To backup database:
-
-```bash
-docker exec neverland-postgres pg_dump -U postgres envio > backup.sql
-```
-
-To restore:
-
-```bash
-cat backup.sql | docker exec -i neverland-postgres psql -U postgres envio
-```
-
-#### Updating the Indexer
-
-Use this path only for compatible V3 updates that require no replay, with
-Postgres and Hasura already running. For V2, follow the
-[isolated migration](DEPLOYMENT.md#migrate-from-v2-to-v3).
-
-```bash
-# Pull latest code
-git pull origin main
-
-# Reload the bind-mounted source and preserve the database
-docker compose -f docker-compose.prod.yml up -d --no-deps --force-recreate indexer
-
-# View startup logs
-docker compose -f docker-compose.prod.yml logs -f indexer
-```
-
-#### Full Reset (Clean Resync)
-
-To resync from genesis:
-
-```bash
-# Stop services
-docker compose -f docker-compose.prod.yml down
-
-# Remove database volume (WARNING: deletes all indexed data)
-docker volume rm neverland-envio_postgres_data
-
-# Restart
-docker compose -f docker-compose.prod.yml up -d
-```
-
-#### Troubleshooting
-
-**Indexer not starting:**
-
-```bash
-# Check logs
-docker compose -f docker-compose.prod.yml logs indexer
-
-# Verify Hasura is healthy
-docker compose -f docker-compose.prod.yml ps hasura
-
-# Check database connection
-docker exec neverland-postgres psql -U postgres -d envio -c "SELECT 1"
-```
-
-**Slow sync performance:**
-
-- Verify `ENVIO_API_TOKEN` is set correctly
-- Check RPC endpoint latency
-- Monitor system resources (CPU, RAM, disk I/O)
-- Review `LOG_LEVEL=debug` for bottlenecks
-
-**Out of memory:**
-
-- Increase Docker memory limit (Settings → Resources)
-- Monitor `envio_source_request_total` by method and tune `block_throttle` for head batching
-
-### Per-market aggregates and history
-
-`PoolStats` carries one row per market (keyed by `PoolAddressesProvider` address)
-and `PoolStatsSnapshot` is its time series, the per-market analogue of
-`ProtocolStatsSnapshot`. Both are queried for the per-market breakdown (Global
-Markets, Isolated Pendle AUSD, Isolated Pendle shMON) rather than the all-pool
-grand total that `ProtocolStats` holds.
-
-Two things to know before querying them:
-
-- `totalRevenueUsd` / `supplyRevenueUsd` / `protocolRevenueUsd` on `PoolStats` are
-  **cumulative since genesis**, matching the `ProtocolStats` trio. Any window
-  (24h, 7d, MTD) is the difference between two `PoolStatsSnapshot` rows, not a
-  sum of rows. The per-pool rows sum back to the `ProtocolStats` total only on an
-  index built from genesis — see the reindex note below.
-- `utilizationRate` is debt divided by available cash plus debt, or zero for an
-  empty market. A reserve values its scaled debt at the latest borrow index
-  from either a debt token event or `ReserveDataUpdated`. Its cash balance is
-  `availableLiquidity`. Pools and the protocol use the booked USD totals
-  `borrowsE8` and `availableE8`. These can lag a reserve index update until the
-  next debt event. The same rules apply to history. Reindex to refresh past rates.
-
-As with the entities below, historical rows only exist after a reindex from the
-release that introduced them.
-
-### GoldSky charts-subgraph replacement entities
-
-`ReserveTx` (unified per-reserve transaction feed) and `ReserveRateSnapshot`
-(hourly rate buckets) are first-class indexer entities written by the
-Supply/RedeemUnderlying/Borrow/Repay/LiquidationCall and ReserveDataUpdated
-handlers — the migrated `neverland-app` Pro feed and APR charts query them
-directly. Historical rows only exist after a reindex from the release that
-introduced them. For the V3 cutover, use the [isolated migration](DEPLOYMENT.md#migrate-from-v2-to-v3).
-
-## Querying the Indexer
-
-Once deployed, query your indexed data using GraphQL:
+### Protocol and market totals
 
 ```graphql
-query {
-  ProtocolStats(where: { id: { _eq: "1" } }) {
+query Markets {
+  ProtocolStats_by_pk(id: "1") {
     tvlUsd
     suppliesUsd
     borrowsUsd
+    utilizationRate
     totalRevenueUsd
+    uniqueUsers
     updatedAt
   }
+  PoolStats(order_by: { tvlUsd: desc }) {
+    id
+    tvlUsd
+    borrowsUsd
+    utilizationRate
+    totalRevenueUsd
+    reserveCount
+  }
 }
+```
 
-query {
-  LeaderboardState {
+Each `PoolStats.id` is a market's `PoolAddressesProvider` address.
+
+### Reserves in a market
+
+```graphql
+query Reserves($market: String!) {
+  Reserve(
+    where: { pool_id: { _eq: $market }, isListed: { _eq: true }, isDropped: { _eq: false } }
+    order_by: { symbol: asc }
+  ) {
+    id
+    symbol
+    decimals
+    priceInUsd
+    liquidityRate
+    variableBorrowRate
+    utilizationRate
+    availableLiquidity
+    totalCurrentDebt
+    supplyCap
+    borrowCap
+  }
+}
+```
+
+Pass a `PoolStats.id` as `market`.
+
+### Tide leaderboard
+
+```graphql
+query TideLeaderboard($tide: numeric!) {
+  LeaderboardState_by_pk(id: "current") {
     currentEpochNumber
     isActive
   }
-  UserEpochStats(where: { epochNumber: { _eq: "1" } }, order_by: { totalPoints: desc }, limit: 10) {
+  UserEpochStats(
+    where: { epochNumber: { _eq: $tide } }
+    order_by: { totalPointsWithMultiplier: desc }
+    limit: 10
+  ) {
     user_id
+    totalPointsWithMultiplier
     totalPoints
-    lpPoints
     depositPoints
     borrowPoints
-    rank
-    lastUpdatedAt
+    lpPoints
+    totalMultiplierBps
   }
-  LeaderboardBlacklist(where: { isBlacklisted: { _eq: true } }) {
-    user_id
-    lastUpdate
+}
+```
+
+Rank users by `totalPointsWithMultiplier`; the `rank` field is not populated.
+
+### One wallet
+
+```graphql
+query Wallet($user: String!) {
+  UserLeaderboardState_by_pk(id: $user) {
+    lifetimePoints
+    votingPower
+    nftMultiplier
+    specialEditionMultiplier
+    vpMultiplier
+    combinedMultiplier
+  }
+  UserReserve(where: { user_id: { _eq: $user } }) {
+    reserve_id
+    currentATokenBalance
+    currentDebt
+    usageAsCollateralEnabledOnUser
+  }
+  DustLockToken(where: { owner: { _eq: $user } }) {
+    id
+    lockedAmount
+    end
+    isPermanent
+  }
+}
+```
+
+Pass the wallet address in lowercase. Position balances reflect the last indexed event for each position.
+
+<details>
+<summary><b>More examples: history, NFT partnerships, LP points, leaderboard settings and the shop</b></summary>
+
+```graphql
+query ReserveHistory($reserve: String!, $since: Int!) {
+  ReserveRateSnapshot(
+    where: { reserve: { _eq: $reserve }, hourStart: { _gte: $since } }
+    order_by: { hourStart: asc }
+  ) {
+    hourStart
+    liquidityAPRRay
+    borrowAPRRay
+  }
+  ReserveTx(where: { reserve: { _eq: $reserve } }, order_by: { timestamp: desc }, limit: 20) {
+    kind
+    user
+    amount
+    timestamp
+    txHash
   }
 }
 
-query {
-  LPPoolConfig(where: { pool: { _eq: "0x..." } }) {
+query MarketHistory($market: String!, $since: Int!) {
+  PoolStatsSnapshot(
+    where: { pool_id: { _eq: $market }, timestamp: { _gte: $since } }
+    order_by: { timestamp: asc }
+  ) {
+    timestamp
+    tvlUsd
+    borrowsUsd
+    utilizationRate
+    totalRevenueUsd
+  }
+}
+
+query Partnerships($user: String!) {
+  NFTPartnership(where: { active: { _eq: true } }) {
+    collection
+    name
+    staticBoostBps
+    startTimestamp
+    endTimestamp
+  }
+  NFTMultiplierConfig_by_pk(id: "current") {
+    firstBonus
+    decayRatio
+  }
+  UserNFTOwnership(where: { user_id: { _eq: $user }, hasNFT: { _eq: true } }) {
+    partnership_id
+    balance
+    lastCheckedAt
+  }
+}
+
+query LPPoints($user: String!) {
+  LPPoolConfig(where: { isActive: { _eq: true } }) {
     pool
+    positionManager
     token0
     token1
     fee
     lpRateBps
-    isActive
   }
-  LPPoolState(where: { pool: { _eq: "0x..." } }) {
+  LPPoolState {
+    pool
     currentTick
     token0Price
     token1Price
     lastUpdate
   }
-  LPPoolFeeStats(where: { pool: { _eq: "0x..." } }) {
+  LPPoolFeeStats {
+    pool
     volumeUsd24h
     feesUsd24h
     feeAprBps
-    lastUpdate
   }
-  UserLPPosition(where: { user_id: { _eq: "0x..." } }) {
+  UserLPPosition(where: { user_id: { _eq: $user } }) {
     tokenId
     pool
     isInRange
@@ -513,105 +290,144 @@ query {
   }
 }
 
-query {
-  # Get all active NFT partnerships with multiplier configuration
-  NFTPartnership(where: { active: { _eq: true } }) {
-    id
-    collection
-    name
-    active
-    staticBoostBps # null = decay, 0 = decay, >0 = static boost (e.g., 2000 = 20%)
-    startTimestamp
-    endTimestamp
+query LeaderboardSettings {
+  LeaderboardConfig_by_pk(id: "global") {
+    depositRateBps
+    borrowRateBps
+    vpRateBps
+    lpRateBps
+    cooldownSeconds
   }
-
-  # Get decay configuration for collections without static boost
-  NFTMultiplierConfig(where: { id: { _eq: "current" } }) {
-    firstBonus # First NFT bonus (e.g., 1000 = 10%)
-    decayRatio # Decay ratio (e.g., 9000 = 90% of previous)
+  VotingPowerTier(where: { isActive: { _eq: true } }, order_by: { tierIndex: asc }) {
+    tierIndex
+    minVotingPower
+    multiplierBps
+  }
+  LeaderboardBlacklist(where: { isBlacklisted: { _eq: true } }) {
+    user_id
     lastUpdate
   }
+}
 
-  # Get user's NFT holdings and calculated multiplier
-  UserLeaderboardState(where: { id: { _eq: "0x..." } }) {
-    nftCount
-    nftMultiplier # Combined static + decay multiplier
-    vpMultiplier
-    combinedMultiplier # (nftMultiplier * vpMultiplier) / 10000, capped at 100000
-    votingPower
-    lifetimePoints
+query Shop($user: String!) {
+  ProfileShopItem(where: { available: { _eq: true } }, order_by: { price: asc }) {
+    itemSlug
+    category
+    price
+    totalQuantityPurchased
   }
-
-  # Get user's specific NFT ownership
-  UserNFTOwnership(where: { user_id: { _eq: "0x..." }, hasNFT: { _eq: true } }) {
-    partnership_id
-    balance
-    hasNFT
-    lastCheckedAt
+  ProfileShopUserItem(where: { user_id: { _eq: $user } }) {
+    itemSlug
+    category
+    permanentOwned
+    consumableQuantity
   }
 }
 ```
 
-## Monitoring and Debugging
+</details>
 
-### Local Development
+## Reading the data
 
-- Access the GraphQL Playground at `http://localhost:4000/graphql`
-- View database logs in the console
-- Use `context.log()` in handlers for custom logging
-- Enable `DEBUG_LP_POINTS=true` for verbose LP point tracing
+**Market aggregates and history.** `ProtocolStats` holds the total across all markets. `PoolStats` holds one row per market, such as the main market and the isolated Pendle AUSD and Pendle shMON markets, and `PoolStatsSnapshot` and `ProtocolStatsSnapshot` are their time series.
 
-### Production
+- `totalRevenueUsd`, `supplyRevenueUsd` and `protocolRevenueUsd` are cumulative since genesis. A window such as 24 hours, 7 days or month to date is the difference between two snapshot rows, not a sum of rows. The per-market rows add up to the `ProtocolStats` total only on an index built from genesis.
+- A snapshot is written for each second in which a market saw activity, so the series is sparse. For a daily or weekly series, take the last row at or before each period boundary and carry it forward. Summing the rows inside a period reads zero on a quiet day.
+- `utilizationRate` is debt divided by available cash plus debt, or zero for an empty market. A reserve values its scaled debt at the latest borrow index from either a debt token event or `ReserveDataUpdated`, and its cash balance is `availableLiquidity`. Markets and the protocol use the booked USD totals `borrowsE8` and `availableE8`, which can lag a reserve index update until the next debt event. History follows the same rules, and only a reindex refreshes past rates.
 
-- Monitor deployment health in the Envio dashboard
-- Set up alerts for failures or performance issues
-- Use IP whitelisting for additional security
+**Charts and transaction feeds.** `ReserveTx` is one feed of supplies, withdrawals (`RedeemUnderlying`), borrows, repayments and liquidations per reserve. Its `reserve` field is the plain `<asset>-<market>` string, so you can filter and page without joins, and a liquidation attaches to the debt reserve with the liquidator as `counterparty`. `ReserveRateSnapshot` keeps hourly last-value buckets of reserve rates, and hours without events have no bucket. Both replace the GoldSky charts subgraph, and the Neverland app's Pro feed and APR charts query them directly. Historical rows for these entities and the per-market stats exist only on an index rebuilt from the release that introduced them.
 
-## Contributing
+**Points and multipliers.** Points accrue per Tide from deposits, borrows, voting power and LP positions at configured hourly rates, plus daily action bonuses. `UserEpochStats` holds one row per user per Tide, and `UserPoints` and `UserLeaderboardState.lifetimePoints` hold lifetime totals. Tides 1–11 are frozen: their scores come from the committed files in `data/`.
 
-1. Fork the repository
-2. Create a feature branch
-3. Make your changes
-4. Ensure `pnpm run test:coverage:check` passes
-5. Submit a pull request
+- Multipliers are basis points, where 10,000 = 1x.
+- An NFT collection with a positive `staticBoostBps` adds that fixed boost, for example 2,000 for +20%. The other collections share a decay series: the first adds `firstBonus` (for example 1,000 for +10%), and each next one adds the previous bonus × `decayRatio` / 10,000 (for example 9,000 for 90% of the previous). The NFT multiplier is capped at 50,000.
+- `combinedMultiplier` is `nftMultiplier` + `specialEditionMultiplier` + `vpMultiplier` − 20,000, clamped between 10,000 (1x) and 100,000 (10x).
 
-## Quality Gates
+## Quick start
 
-This project maintains high code quality standards:
+Use Node 26.15.1 from [`.nvmrc`](./.nvmrc), pnpm 10.34.10 from `package.json#packageManager`, and Docker for the local database. Node 25 and later do not bundle Corepack, so install pnpm directly:
 
-- **Pre-commit hooks**: Enforce code generation cleanliness, formatting, linting, type checks, and the coverage gate
-- **CI**: Enforce formatting, linting, type checks, and generated-source cleanliness
-- **Test Coverage**: Require 100% statements, branches, functions, and lines for included sources; `src/handlers/lp.ts` is the sole executable coverage exception
-- **Type Safety**: Strict TypeScript configuration
+```bash
+nvm use
+npm install -g pnpm@10.34.10
+pnpm install
+cp .env.example .env
+```
 
-## Troubleshooting
+Set `ENVIO_API_TOKEN` in `.env` for HyperSync access, or rely on the Envio CLI login. The [environment reference](./DEPLOYMENT.md#3-environment) covers every variable. Then start the indexer:
 
-### Common Issues
+```bash
+pnpm run local:docker:up   # local Postgres and Hasura
+pnpm run codegen           # generate types from config.yaml and schema.graphql
+pnpm run dev               # index with hot reload
+```
 
-**Indexer not starting:**
+`pnpm run dev` keeps the local database between runs, and `pnpm run dev:restart` clears it and reindexes from scratch. While it runs, the Hasura console is at `http://localhost:8080` (admin secret `testing`) and the GraphQL API at `http://localhost:8080/v1/graphql`. A full sync from the configured start blocks takes a while. Set `DEBUG_LP_POINTS=true` for verbose LP point tracing.
 
-- Check Node.js and pnpm versions
-- Verify Docker is running (for local development)
-- Ensure `.env` file is properly configured
+## Development
 
-**Missing data after deployment:**
+| Command                                          | Purpose                                                          |
+| ------------------------------------------------ | ---------------------------------------------------------------- |
+| `pnpm run codegen`                               | Generate Envio types from `config.yaml` and `schema.graphql`.    |
+| `pnpm run dev`                                   | Run the indexer locally with hot reload, keeping its database.   |
+| `pnpm run dev:restart`                           | Clear local state and reindex from scratch.                      |
+| `pnpm run start`                                 | Start the indexer in production mode.                            |
+| `pnpm run stop`                                  | Stop the local environment and remove its database.              |
+| `pnpm run local:docker:up` / `local:docker:down` | Start or stop local Postgres and Hasura.                         |
+| `pnpm run type-check`                            | Regenerate the Envio bindings, then run the TypeScript compiler. |
+| `pnpm run format` / `format:check`               | Apply or check Biome formatting.                                 |
+| `pnpm run lint` / `lint:fix`                     | Check TypeScript with Biome, or apply safe fixes.                |
+| `pnpm run test`                                  | Run the tests with Node's test runner and `tsx`.                 |
+| `pnpm run test:build`                            | Type-check handlers and tests without emitting files.            |
+| `pnpm run test:coverage`                         | Generate a coverage report.                                      |
+| `pnpm run test:coverage:check`                   | Enforce 100% lines, functions, branches and statements.          |
 
-- Verify the starting block number
-- Check if contracts are correctly configured
-- Review handler logic for data processing
+Biome formats TypeScript under `src/`, ABI JSON, and root JSON and YAML files, and it lints TypeScript across the repository, including `scripts/`. `biome.json` excludes generated bindings, build output and lockfiles.
 
-**Performance issues:**
+Tests run the real handlers against in-memory snapshots, and the native routing tests use [Envio's `createTestIndexer()`](https://docs.envio.dev/docs/HyperIndex/testing). To run one file, load the test environment first so local prefill settings cannot affect the fixtures:
 
-- Adjust `full_batch_size` in config.yaml
-- Optimize handler logic
-- Consider using unordered multichain mode
+```bash
+node --import tsx --import ./src/__tests__/test-env-preload.ts --test src/__tests__/pool-events.test.ts
+```
 
-### Getting Help
+After changing `schema.graphql` or `config.yaml`, run `pnpm run codegen`, update the handlers, and rerun the tests. A full local sync is the way to validate SQL persistence and data parity.
 
-- Join the [Envio Discord](https://discord.gg/envio) for community support
-- Check the [Envio Documentation](https://docs.envio.dev/)
-- Review existing issues in the repository
+| Path                                                    | Contents                                                                   |
+| ------------------------------------------------------- | -------------------------------------------------------------------------- |
+| `config.yaml`                                           | Chain, contracts, events, start blocks and the handler for each contract.  |
+| `schema.graphql`                                        | The entities and enums behind the database tables and the GraphQL API.     |
+| `src/handlers/`                                         | Event handlers by domain, plus the shared settlement and caching engine.   |
+| `src/helpers/`                                          | Pure logic: ray and wad math, points, Uniswap V3 math, prefill, constants. |
+| `src/__tests__/`                                        | Test suites, fixtures and the in-memory test adapter.                      |
+| `abis/`                                                 | Contract ABIs for lending, leaderboard, helpers, Uniswap and Balancer.     |
+| `data/`                                                 | Frozen Tide files and the prefill snapshot.                                |
+| `scripts/`                                              | Tide export and verification, parity checks and operator helpers.          |
+| `docker-compose.prod.yml`, `docker-compose.staging.yml` | Self-hosted production and staging stacks.                                 |
 
-## License
+To contribute, fork the repository, create a feature branch, and open a pull request once `pnpm run test:coverage:check` passes. The Husky pre-commit hook runs codegen, the source cleanliness check, formatting, lint, type-checking and the coverage gate, and CI checks formatting, lint, types and source cleanliness. Sources under `src/` need 100% statement, branch, function and line coverage, with `src/handlers/lp.ts` as the only excluded handler, and TypeScript runs in strict mode. [`AGENTS.md`](./AGENTS.md) describes the architecture and working conventions.
 
-See `LICENSE` for licensing information.
+## Documentation
+
+| Guide                                        | Read it for                                                                                  |
+| -------------------------------------------- | -------------------------------------------------------------------------------------------- |
+| [Deployment](./DEPLOYMENT.md)                | Self-hosting, blue/green migration, prefill, staging, verification and troubleshooting.      |
+| [Environment](./DEPLOYMENT.md#3-environment) | Every variable for local, self-hosted and hosted deployments.                                |
+| [Changelog](./CHANGELOG.md)                  | Notable changes and their data impact.                                                       |
+| [AGENTS.md](./AGENTS.md)                     | Architecture, the codegen loop, quality gates, Tide rules, handler map and testing patterns. |
+| [schema.graphql](./schema.graphql)           | Every entity and field in the API.                                                           |
+| [Envio HyperIndex](https://docs.envio.dev/)  | The indexing framework, configuration and CLI.                                               |
+
+For help, ask framework questions in [Envio's Discord](https://discord.gg/envio), protocol questions in [Neverland's Discord](https://discord.com/invite/neverland), or check this repository's [issues](https://github.com/Neverland-Money/neverland-hyperindex/issues).
+
+## License and notices
+
+See [LICENSE](./LICENSE) for the Business Source License 1.1 terms. The Additional Use Grant permits non-commercial use and excludes production deployment outside the Neverland Foundation without written permission. The Change License is MIT, effective on the Change Date of December 27, 2028. Alternative licensing inquiries can be sent to `legal@neverland.money`. Files generated by Envio HyperIndex are covered by the HyperIndex EULA, which requires credit to HyperIndex. ABIs under `abis/`, including Aave v3 interfaces, keep their upstream licenses, and dependencies keep their own licenses and notices.
+
+<p>
+  <a href="https://neverland.money"><img src="https://img.shields.io/badge/Website-neverland.money-1C4192?style=for-the-badge&labelColor=4B1F7A&logo=safari&logoColor=white" height="22" alt="Website"/></a>
+  <a href="https://app.neverland.money"><img src="https://img.shields.io/badge/App-app.neverland.money-1C4192?style=for-the-badge&labelColor=4B1F7A&logo=ethereum&logoColor=white" height="22" alt="App"/></a>
+  <a href="https://discord.com/invite/neverland"><img src="https://img.shields.io/badge/Discord-Join%20Server-1C4192?style=for-the-badge&labelColor=4B1F7A&logo=discord&logoColor=white" height="22" alt="Discord"/></a>
+  <a href="https://x.com/Neverland_Money"><img src="https://img.shields.io/badge/X-%40Neverland__Money-1C4192?style=for-the-badge&labelColor=4B1F7A&logo=x&logoColor=white" height="22" alt="X"/></a>
+</p>
+
+<p><sub><a href="#readme-top">Back to top</a></sub></p>

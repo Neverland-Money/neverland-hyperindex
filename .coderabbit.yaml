@@ -16,7 +16,6 @@ reviews:
       enabled: true
       filePatterns:
         - AGENTS.md
-        - CLAUDE.md
         - files: ISSUES.md
           applyTo: "src/handlers/**,src/helpers/**,src/__tests__/**,scripts/compare-leaderboard-parity.ts,scripts/export-*.ts"
         - files: DEPLOYMENT.md

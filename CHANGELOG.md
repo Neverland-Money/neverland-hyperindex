@@ -6,7 +6,32 @@ whether a reindex is required, and which tides shift.
 
 Newest first.
 
-## Unreleased
+## 2.0.0 - 2026-12-20
+
+### Breaking changes
+
+- **Runtime.** Node 26.15.1 or later (`engines.node`), and the package is ESM
+  (`"type": "module"`). The indexer runs stock Envio 3.21.0 instead of a patched
+  Envio 2.32.12.
+- **Container image.** The indexer containers use the glibc image
+  `node:26.15.1-trixie-slim`; Alpine (musl) images fail at codegen. Blue/green deployments
+  need the same image in the ops template first; see the
+  [ops image prerequisite](DEPLOYMENT.md#ops-image-prerequisite).
+- **Environment.** `TUI_OFF=true` is now `ENVIO_TUI=false`, and `ENVIO_PG_PUBLIC_SCHEMA` is
+  now `ENVIO_PG_SCHEMA`. `ENVIO_HEAD_DEBOUNCE_MS` is retired with the Envio patch;
+  `block_throttle` in `config.yaml` batches head queries instead.
+- **Database.** A V2 database cannot be upgraded in place. Build a fresh V3 index on the
+  idle color through blue/green ([migration](DEPLOYMENT.md#migrate-from-v2-to-v3)), and roll
+  back only by switching traffic to the previous color ([rollback](DEPLOYMENT.md#rollback)).
+- **API.** `chain_metadata.num_events_processed` changes from `Int` to `Float`.
+- **Data semantics.** Utilization follows the on-chain definition, debt divided by cash plus
+  debt, for reserves, markets and the protocol. Reserve cash (`availableLiquidity`) and
+  lifetime cash totals follow Pool events, and a liquidation deducts seized collateral from
+  cash only when it is paid out in underlying. `User.borrowedReservesCount` counts the
+  reserves with open debt (`scaledDebt > 0`).
+
+The entries below give the details and data impact of each change, including the GraphQL
+schema removals and renames.
 
 ### Envio V3
 
